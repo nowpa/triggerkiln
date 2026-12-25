@@ -2,6 +2,17 @@
 
 ## 0.2.6 — unreleased
 
+- Round 16 (A/B/C paired audit): magick montage/compare/
+  mogrify outputs and two-value options, clone flag values,
+  curl/wget combined/attached output flags, heredoc content
+  in body/guide/whole-tree scans, indented and `<pre>`
+  download-then-execute in document order, pipe-to-shell
+  variants (busybox/xargs/`|&`/php/pwsh/process substitution),
+  checksum-verification scoping, taint through copy/base64/
+  variable destinations, secret placeholders vs namespace/
+  CDATA/YAML-tag variants, over-broad `allowed-tools`
+  grants, guide HTML discovery, and bundled-script scope.
+
 - Command fences: heredoc bodies are content, not commands;
   existence guards scope to their `&&` chain / `if…fi` block
   (`;` and `||` after a guard run unconditionally, cross-line
@@ -166,7 +177,7 @@
   auto-exec, nested-skill, and size scans skip them),
   while `vendor/` still is. Competitor star counts
   re-checked 2026-12-26 (agnix 531★, lintlang 159★).
-- Tests: 99.
+- Tests: 100.
 
 ## 0.2.5 — 2026-12-25
 

@@ -8,3 +8,4 @@ __pycache__/
 dist/
 *.skill
 QUEUE.md
+node_modules/

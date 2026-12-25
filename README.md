@@ -451,7 +451,7 @@ are deferred, not silently absent.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 99 tests
+python3 -m unittest discover -s tests   # 100 tests
 ```
 
 ## License
