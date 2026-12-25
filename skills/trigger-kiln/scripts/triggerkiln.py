@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""TriggerKiln — scaffold and lint agent skills (SKILL.md folders).
+
+An agent skill is only as good as its trigger description and the files
+it points at. TriggerKiln checks the boring, breakable parts before your
+agent silently never loads the skill:
+
+  init   generate a compliant SKILL.md skeleton
+  lint   validate frontmatter, trigger description, links, placeholders
+  test   smoke-test bundled Python scripts (byte-compile every .py)
+
+Zero dependencies, Python 3.9+ standard library only. No network,
+no telemetry. Exit codes: 0 = clean, 1 = findings, 2 = usage/IO error,
+so it drops straight into CI or a pre-commit hook.
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+__version__ = "0.2.0"
+
+NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+# Inline destinations may contain one level of balanced parentheses
+# (`references/my(1).md`); stopping at the first `)` truncates them.
+LINK_RE = re.compile(
+    # Link text may nest one bracket level (`[a [b] c](x.md)`);
+    # the destination is tokenised so an escaped `\)` or `\ `
+    # does not end/truncate it, and may sit on the next line.
+    r"(?<!\\)!?\[(?:[^\[\]]|\[[^\]]*\]){0,500}\]"
+    r"\(\s*((?:\\.|[^()\\]|\((?:\\.|[^()\\])*\))*?)\s*\)",
+    re.DOTALL)
+# [![alt](img.png)](page.md): the outer destination is navigation too.
+OUTER_LINK_RE = re.compile(
+    r"(?<!\\)\[!\[[^\]]{0,500}\]\([^()]*\)\]\(([^()]*)\)")
+# Reference-style links: `[guide][g]` / `[guide][]` / `[guide]`, with
+# the destination on a `[g]: references/guide.md` definition line.
+REF_DEF_RE = re.compile(
+    r"^\s*(?:>\s*)?\[([^\]]{1,200})\]:[ \t]*(<[^>]+>|\S+)?")
+REF_USE_RE = re.compile(r"(?<!\\)!?\[([^\]]{0,500})\]\[([^\]]{0,200})\]")
+SHORTCUT_REF_RE = re.compile(r"(?<!\\)!?\[([^\]]{1,500})\](?![\[(])")
+# Skills also embed raw HTML; an <a href> / <img src> is navigation
+# the agent follows just like a Markdown link.
+HTML_LINK_RE = re.compile(
+    # The attribute name must follow whitespace: `data-href`,
+    # `:href`, `v-bind:href` are framework bindings holding
+    # expressions, not navigation destinations.
+    r"<(?:[^>\"']|\"[^\"]*\"|'[^']*')+?"
+    r"\s(href|src|srcset|poster)\s*=\s*"
+    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE | re.DOTALL)
+# Fenced code blocks: ``` or ~~~, any length >= 3. A four-backtick
+# fence exists precisely to show triple-backtick examples inside it.
+# Fences may sit inside nested lists (4+ spaces) or blockquotes.
+FENCE_RE = re.compile(r"^\s*(?:>\s*)?(`{3,}|~{3,})(.*)$")
+SCRIPT_REF_RE = re.compile(
+    r"`((?:\./)?(?:scripts|references|assets)[/\\][^`\s]+)`")
+# A command fence is an instruction the agent runs, not an example:
+# `python3 scripts/gone.py` inside ```bash breaks exactly like a
+# backticked reference. Documentation fences (```markdown showing
+# link syntax) stay examples and are not checked.
+FENCE_PATH_RE = re.compile(
+    # Not after `(`: `[x](references/nope.md)` in a code span is
+    # link syntax being quoted, not a command being run.
+    r"(?<![\w./\\(\[-])((?:\./)?(?:scripts|references|assets)"
+    r"[/\\][^\s'\"`)\]}>]+)")
+EXAMPLE_FENCE_LANGS = {"markdown", "md", "text", "txt", "example",
+                       "diff", "mermaid"}
+# `TODO:` / `todo:` is unfinished work; a skill *about* TODO
+# handling ("## TODO handling", "flag FIXME comments") is finished.
+PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|XXX)\s*[:(\-]", re.I)
+ANGLE_PLACEHOLDER_RE = re.compile(r"<([A-Za-z][\w ./-]{1,58})>")
+# Angle brackets that are markup, not unfinished placeholders.
+HTML_TAGS = {"a", "abbr", "article", "aside", "audio", "b", "blockquote",
+             "body", "br", "button", "canvas", "caption", "code",
+             "details", "div", "em", "fieldset", "figcaption", "figure",
+             "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+             "head", "header", "hr", "html", "i", "iframe", "img",
+             "input", "kbd", "label", "legend", "li", "main", "nav",
+             "ol", "option", "p", "pre", "script", "section", "select",
+             "source", "span", "strong", "style", "sub", "summary",
+             "sup", "svg", "table", "tbody", "td", "textarea", "tfoot",
+             "th", "thead", "title", "tr", "ul", "video"}
+TRIGGER_WORDS = ("use when", "use this", "use for", "use to", "when ",
+                 "before ", "after ", "whenever", "for requests",
+                 "trigger", "invoke", "apply when",
+                 # CJK trigger phrasing: a Chinese/Japanese/Korean
+                 # description is not missing its trigger just because
+                 # it never says "use when".
+                 "if the user", "handles", "apply to", "cuando",
+                 "quando", "lorsque", "utiliser", "verwenden",
+                 "usare quando", "da usare",
+                 "使用時", "當使用者", "用於", "適用於", "啟用",
+                 "用在", "觸發", "使用者要求", "使用者提供",
+                 "使用する", "ときに", "場合", "際に",
+                 "사용할 때", "사용하세요", "경우", "때")
+KNOWN_KEYS = {"name", "description", "license", "compatibility",
+              "metadata", "allowed-tools", "version",
+              # Keys real loaders (e.g. Claude Code skills) accept;
+              # warning on them trains users to ignore the linter.
+              "argument-hint", "disable-model-invocation",
+              "user-invocable", "model", "context", "agent", "hooks",
+              "paths", "shell", "author", "homepage",
+              "when_to_use", "arguments", "disallowed-tools",
+              "effort"}
+MAX_BODY_LINES = 500
+MIN_DESC, MAX_DESC = 40, 1024
+
+TEMPLATE = """---
+name: {name}
+description: {description}
+---
+
+# {title}
+
+TODO: one paragraph on what this skill does and when the agent should
+reach for it instead of improvising.
+
+## Workflow
+
+1. TODO: first step, with the exact command or file to use.
+2. TODO: second step.
+3. Verify the result before reporting success.
+
+## Example
+
+```bash
+# TODO: a real command the agent can copy, with expected output
+echo "replace me"
+```
+
+## Known limits
+
+- TODO: what this skill deliberately does not cover.
+"""
+
+
+class Finding:
+    def __init__(self, severity, check, detail, line=None):
+        self.severity = severity  # "error" | "warning"
+        self.check = check
+        self.detail = detail
+        self.line = line
+
+    def as_dict(self):
+        return {"severity": self.severity, "check": self.check,
+                "detail": self.detail, "line": self.line}
+
+
+def parse_frontmatter(text):
+    """Return (fields dict, body, error or None). Deliberately tiny YAML
+    subset: `key: value` lines, quoted values, folded continuation lines
+    indented under a key. Enough for SKILL.md frontmatter, no PyYAML."""
+    # utf-8-sig files from Windows editors start with a BOM; loaders
+    # strip it, so a BOM is not "missing frontmatter".
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or not re.match(r"^---(\s+#.*)?\s*$", lines[0]):
+        return {}, text, "file does not start with a `---` frontmatter block"
+    fields, current = {}, None
+    # The whole mapping may be indented (`  name: ...`); its first
+    # key sets the base indent. Anything indented deeper is nested
+    # under the previous key — `metadata:` children named `name:` /
+    # `description:` are metadata, not the skill's trigger fields,
+    # and must never override (or substitute for) the top level.
+    base_indent = None
+    pending_block = None  # key awaiting indented block-scalar content
+    anchors = {}  # YAML `&name value` / `*name` alias resolution
+    for i, raw in enumerate(lines[1:], start=2):
+        if re.match(r"^---(\s+#.*)?\s*$", raw):
+            return fields, "\n".join(lines[i:]), None
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        # YAML keys may be quoted or have space before the colon;
+        # keys are case-sensitive (`Name:` is not `name:` to a
+        # loader). A tab after the colon or no space at all
+        # (`name:probe`) is not a mapping entry.
+        m = re.match(
+            r'^( *)(?:"([^"]+)"|' + r"'([^']+)'"
+            r'|([A-Za-z0-9][\w.-]*))\s*:(?: +(.*)|\s*)$', raw)
+        if base_indent is None and m:
+            base_indent = indent
+        if m and indent <= (base_indent or 0):
+            base_indent = indent
+            pending_block = None
+            current = next(g for g in m.groups()[1:4] if g)
+            value = (m.group(5) or "").strip()
+            # YAML anchors/tags are not part of the value a loader
+            # reads: `name: &n my-skill`, `name: !!str my-skill`.
+            anchor = None
+            while True:
+                am = re.match(r"(?:&(\S+)|!!?\S+)\s+(.*)$", value)
+                if not am:
+                    break
+                anchor = am.group(1) or anchor
+                value = am.group(2).strip()
+            if re.fullmatch(r"\*\S+", value):
+                value = anchors.get(value[1:], value)
+            quoted = re.match(r'^("(?:[^"\\]|\\.)*"|' + "'[^']*')"
+                              r'(?:\s+#.*)?$', value)
+            if quoted:
+                token = quoted.group(1)
+                if token[0] == '"':
+                    # YAML double-quoted scalars share JSON's escapes;
+                    # `init` writes descriptions this way so a colon,
+                    # a `#`, or a quote in the text cannot corrupt
+                    # the frontmatter. A trailing ` # comment` after
+                    # the closing quote is not part of the value.
+                    try:
+                        value = json.loads(token)
+                    except ValueError:
+                        value = "\x00invalid:" + value
+                else:
+                    value = token[1:-1].replace("''", "'")
+            elif value[:1] in ('"', "'"):
+                # Unterminated quote: a real YAML loader rejects the
+                # whole frontmatter, so the skill never triggers.
+                value = "\x00invalid:" + value
+            else:
+                # YAML: `name: my-skill # folder` — the comment is
+                # not part of the value.
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+                if (value and value[:1] in "[{"
+                        and not value.endswith(("]", "}"))):
+                    # Unclosed flow collection: loader rejects all.
+                    value = "\x00invalid:" + value
+                elif value[:1] not in "[{" and (
+                        ": " in value or value.endswith(":")):
+                    # A plain scalar may not contain `: ` — YAML
+                    # reads it as a nested mapping and errors out.
+                    # Quote the value instead.
+                    value = "\x00invalid:" + value
+                elif value and (value.lower() in (
+                        "null", "~", "true", "false", "yes", "no",
+                        "on", "off")
+                        or re.fullmatch(r"[-+]?\d[\d_.]*", value)
+                        or value[:1] in "[{"):
+                    # YAML typed value, not a string: loaders reject
+                    # or misread it as a name/description. An empty
+                    # value is just missing, not non-string.
+                    value = "\x00non-string:" + value
+            if re.fullmatch(r"[>|](?:[+-]?\d*|\d+[+-]?)", value):
+                fields[current] = ""
+                pending_block = current
+            else:
+                fields[current] = value
+            if anchor:
+                anchors[anchor] = fields[current]
+        elif indent > (base_indent or 0) and current:
+            # Continuation / folded block / nested mapping content:
+            # belongs to the current top-level key, never replaces it.
+            pending_block = None
+            fields[current] = (fields[current] + " "
+                               + raw.strip()).strip()
+        elif raw.strip():
+            if pending_block:
+                # Block scalar (`description: >`) whose content is
+                # not indented is invalid YAML, not an empty value.
+                fields[pending_block] = "\x00invalid:block scalar " \
+                    "content must be indented"
+                pending_block = None
+            current = None
+    return {}, text, "frontmatter block is never closed with `---`"
+
+
+def _duplicate_keys(text):
+    """Top-level frontmatter keys declared more than once. Loaders
+    disagree on first-vs-last wins, so the skill that triggers may
+    not be the one the author read."""
+    seen, dupes = set(), []
+    for raw in text.lstrip("\ufeff").splitlines()[1:]:
+        if re.match(r"^---(\s+#.*)?\s*$", raw):
+            break
+        m = re.match(r'^(?:"([^"]+)"|' + r"'([^']+)'"
+                     r'|([A-Za-z0-9][\w.-]*))\s*:', raw)
+        if m:
+            key = next(g for g in m.groups() if g)
+            if key in seen and key not in dupes:
+                dupes.append(key)
+            seen.add(key)
+    return dupes
+
+
+def _escapes(skill_dir, target):
+    """True if a relative target resolves outside the skill folder —
+    it exists on the author's machine but will not travel with the
+    copied skill."""
+    base = os.path.realpath(str(skill_dir))
+    joined = os.path.realpath(os.path.join(base, target))
+    return os.path.commonpath([base, joined]) != base
+
+
+def _link_target(raw, split_title=True):
+    """Normalize a Markdown link destination: `<my file.md>`,
+    `guide.md "Title"`, `guide.md#anchor`, `my%20file.md` all name
+    a plain relative path. HTML attribute values are already quoted,
+    so a space in one is part of the path, not a title separator."""
+    target = raw.strip()
+    if target.startswith("<") and ">" in target:
+        target = target[1:target.index(">")]
+    elif split_title:
+        # Split the title on an *unescaped* space: `my\ guide.md`
+        # is one destination, `guide.md "Title"` is dest + title.
+        parts = re.split(r"(?<!\\)\s+", target)
+        target = parts[0] if parts else ""
+        if target[:1] in ('"', "'"):
+            target = ""  # title only, empty destination
+    target = target.split("#")[0].split("?")[0]
+    # Markdown backslash escapes: `my\ file.md`, `my\)file.md`.
+    target = re.sub(r"\\([\\`*{}\[\]()#+\-.!_> ])", r"\1", target)
+    return unquote(target)
+
+
+def _srcset_targets(value):
+    """Split a srcset attribute into URLs. A data: URI contains
+    commas (`data:image/png;base64,iVBOR... 1x`) that are part of
+    the URL, not candidate separators — splitting on every comma
+    invents a dead link out of the base64 payload."""
+    targets, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and value[i] in " \t\n,":
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not value[i].isspace():
+            i += 1
+        url = value[start:i]
+        if url.endswith(","):
+            targets.append(url.rstrip(","))
+            continue
+        targets.append(url)
+        while i < n and value[i] != ",":
+            i += 1  # descriptors (`1x`, `480w`) up to the next comma
+    return [t for t in targets if t]
+
+
+def _normalize_ref(ref):
+    """Clean a `scripts/…` reference, or None if it names a template
+    rather than a file (`scripts/<name>.py`, `scripts/$tool.py`,
+    `scripts/{a,b}.py`, `scripts/...`). `?query` and `#anchor` and
+    `:line` suffixes name the same file and are stripped."""
+    ref = ref.replace("\\", "/").removeprefix("./")
+    ref = ref.split("#")[0]
+    ref = re.sub(r"(\.[A-Za-z0-9]+)\?.*$", r"\1", ref)
+    ref = re.sub(r"\?[^/]*=.*$", "", ref)
+    ref = re.sub(r":\d+(?:-\d+)?(?::\d+)?$", "", ref).rstrip(".,;:")
+    if (not ref or ref.endswith("/") or "..." in ref
+            or any(ch in ref for ch in "<>{}$")
+            or "%s" in ref or "%d" in ref):
+        return None
+    return ref
+
+
+def _check_link(skill_dir, target, line, findings):
+    """Append a finding if a link destination (already normalized by
+    _link_target) is absolute, escapes the skill, or does not exist.
+    External URLs and pure fragments are not ours to check."""
+    if not target or target.startswith("//"):
+        return
+    if any(tok in target for tok in ("${", "{{", "{%", "<", ">")):
+        return  # template expression, filled in at render time
+    if re.match(r"^[A-Za-z]:[\\/]", target) or target.startswith("\\\\"):
+        # C:\\… / UNC: an absolute Windows path, not a URL scheme —
+        # it will not travel with the skill.
+        findings.append(Finding(
+            "warning", "absolute-link",
+            f"link target `{target}` is an absolute path; it "
+            "will not travel with the copied skill folder",
+            line=line))
+        return
+    if re.match(r"^[A-Za-z]:", target) \
+            or target.lower().startswith("file:"):
+        findings.append(Finding(
+            "warning", "absolute-link",
+            f"link target `{target}` is an absolute path; it "
+            "will not travel with the copied skill folder",
+            line=line))
+        return
+    if re.match(r"^[A-Za-z][\w+.-]*:", target):
+        return
+    # Windows authors write references\\guide.md; the file is
+    # references/guide.md everywhere else.
+    target = target.replace("\\", "/")
+    if target.startswith("/"):
+        findings.append(Finding(
+            "warning", "absolute-link",
+            f"link target `{target}` is an absolute path; it "
+            "will not travel with the copied skill folder",
+            line=line))
+    elif _escapes(skill_dir, target):
+        findings.append(Finding(
+            "error", "link-escapes-skill",
+            f"link target `{target}` points outside the skill "
+            "folder; it will break when the skill is copied",
+            line=line))
+    elif any(ch in target for ch in "*["):
+        if not list(skill_dir.glob(target)):
+            findings.append(Finding(
+                "error", "dead-link",
+                f"link target `{target}` matches nothing in the "
+                "skill folder", line=line))
+    elif not (skill_dir / target).exists():
+        findings.append(Finding(
+            "error", "dead-link",
+            f"link target `{target}` does not exist", line=line))
+
+
+def _skill_dir(path):
+    """Accept a skill folder or the SKILL.md inside it — pointing the
+    tool at the file is the most natural first guess, not an error."""
+    path = Path(path)
+    if path.is_file() and path.name.lower() == "skill.md":
+        return path.parent
+    return path
+
+
+def _missing_skill_md(skill_dir):
+    """Finding for a folder with no SKILL.md. On case-insensitive
+    filesystems (Windows/macOS) `skill.md` works locally and then
+    fails on Linux CI, so name the rename instead of just "missing"."""
+    try:
+        variants = [e.name for e in Path(skill_dir).iterdir()
+                    if e.name.lower() == "skill.md"
+                    and e.name != "SKILL.md"]
+    except OSError:
+        variants = []
+    if variants:
+        return Finding(
+            "error", "missing-skill-md",
+            f"found `{variants[0]}` but loaders look for `SKILL.md` "
+            "exactly; rename it (case matters on Linux)")
+    if (Path(skill_dir) / "SKILL.md").is_dir():
+        return Finding("error", "missing-skill-md",
+                       "SKILL.md is a directory, not a file")
+    return Finding("error", "missing-skill-md",
+                   f"no SKILL.md in {skill_dir}")
+
+
+def _read_skill_md(md):
+    """Return (text, error Finding or None). SKILL.md must be UTF-8:
+    silently replacing undecodable bytes (errors="replace") lints a
+    corrupted file clean, and a UTF-16 file from a Windows editor
+    otherwise reports the misleading "no frontmatter"."""
+    raw = md.read_bytes()
+    for bom, label in ((b"\xff\xfe\x00\x00", "UTF-32"),
+                       (b"\x00\x00\xfe\xff", "UTF-32"),
+                       (b"\xff\xfe", "UTF-16"),
+                       (b"\xfe\xff", "UTF-16")):
+        if raw.startswith(bom):
+            return None, Finding(
+                "error", "invalid-encoding",
+                f"SKILL.md is {label}, not UTF-8; re-save it as "
+                "UTF-8 or loaders may never see the skill")
+    if b"\x00" in raw:
+        return None, Finding(
+            "error", "invalid-encoding",
+            "SKILL.md contains NUL bytes (UTF-16 without a BOM, or "
+            "binary content); re-save it as UTF-8")
+    try:
+        return raw.decode("utf-8-sig"), None
+    except UnicodeDecodeError as exc:
+        return None, Finding(
+            "error", "invalid-encoding",
+            f"SKILL.md is not valid UTF-8 (byte {exc.start}); "
+            "re-save it as UTF-8 instead of a legacy encoding")
+
+
+def lint_skill(skill_dir):
+    """Return a list of Finding for the skill folder at skill_dir."""
+    skill_dir = _skill_dir(skill_dir)
+    md = skill_dir / "SKILL.md"
+    if not md.is_file():
+        return [_missing_skill_md(skill_dir)]
+    text, encoding_error = _read_skill_md(md)
+    if encoding_error:
+        return [encoding_error]
+    findings = []
+    fields, body, error = parse_frontmatter(text)
+    if error:
+        return [Finding("error", "frontmatter", error, line=1)]
+
+    name = fields.get("name", "")
+    if name.startswith("\x00invalid:"):
+        findings.append(Finding(
+            "error", "invalid-name",
+            "name is not valid YAML (unterminated quote or `: ` in a "
+            "plain scalar); a loader rejects the whole frontmatter"))
+        name = ""
+    elif name.startswith("\x00non-string:"):
+        findings.append(Finding(
+            "error", "invalid-name",
+            f"name `{name.split(':', 1)[1]}` is not a YAML string; "
+            "quote it or use a plain lowercase-hyphen name"))
+        name = ""
+    elif not name:
+        findings.append(Finding("error", "missing-name",
+                                "frontmatter has no `name`"))
+    elif not NAME_RE.match(name) or len(name) > 64:
+        findings.append(Finding(
+            "error", "invalid-name",
+            f"name `{name}` must be lowercase letters/digits/hyphens, "
+            "max 64 chars (agents match skills by this name)"))
+    elif name != Path(os.path.abspath(skill_dir)).name:
+        # abspath, not resolve: `lint .` inside the folder must
+        # compare against the folder's real name (not ""), while a
+        # symlinked folder keeps the name the user chose.
+        folder = Path(os.path.abspath(skill_dir)).name
+        findings.append(Finding(
+            "warning", "name-dir-mismatch",
+            f"name `{name}` != folder name `{folder}`; "
+            "some loaders require them to match"))
+
+    desc = fields.get("description", "")
+    if desc.startswith("\x00invalid:"):
+        findings.append(Finding(
+            "error", "invalid-description",
+            "description is not valid YAML (unterminated quote, "
+            "`: ` in a plain scalar, or unindented block content); "
+            "quote it — a loader rejects the whole frontmatter"))
+        desc = ""
+    elif desc.startswith("\x00non-string:"):
+        findings.append(Finding(
+            "error", "invalid-description",
+            "description is not a YAML string (null/number/flow "
+            "collection); write it as plain or quoted text"))
+        desc = ""
+    elif not desc:
+        findings.append(Finding(
+            "error", "missing-description",
+            "frontmatter has no `description` — the agent decides "
+            "whether to load this skill from that text alone"))
+    else:
+        # Padding with spaces is not trigger signal; some loaders
+        # append `when_to_use` to the description, so it counts.
+        desc = desc.strip()
+        extra = fields.get("when_to_use", "").strip()
+        if extra and not extra.startswith("\x00"):
+            desc = (desc + " " + extra).strip()
+        # CJK characters carry roughly a word each; counting them
+        # like Latin letters flags complete Chinese descriptions
+        # as too short.
+        effective = len(desc) + sum(
+            1 for ch in desc if "\u2e80" <= ch <= "\u9fff"
+            or "\uac00" <= ch <= "\ud7af")
+        if effective < MIN_DESC:
+            findings.append(Finding(
+                "warning", "description-too-short",
+                f"description is {len(desc)} chars; under {MIN_DESC} "
+                "rarely gives the agent enough signal to trigger"))
+        if len(desc) > MAX_DESC:
+            findings.append(Finding(
+                "warning", "description-too-long",
+                f"description is {len(desc)} chars (max {MAX_DESC}); "
+                "move detail into the body"))
+        if "<" in desc or ">" in desc:
+            findings.append(Finding(
+                "warning", "description-angle-brackets",
+                "description contains `<`/`>`; some loaders "
+                "reject angle brackets in descriptions"))
+        if re.match(r"(TODO|TBD|FIXME|XXX)\b", desc):
+            # The init skeleton's placeholder description left
+            # unfilled: it triggers on nothing meaningful. A
+            # description merely mentioning TODOs mid-sentence
+            # (a TODO-scanning skill) is finished and stays clean.
+            findings.append(Finding(
+                "warning", "placeholder-left",
+                "description still starts with a placeholder "
+                f"({desc[:40]}…); write the real trigger text"))
+        if not (any(w in desc.lower() for w in TRIGGER_WORDS)
+                or desc.lower().startswith("for ")
+                or re.search(r"(當|使用者|用戶).{0,30}時", desc)):
+            findings.append(Finding(
+                "warning", "no-trigger-phrasing",
+                "description never says when to use the skill "
+                "(try starting with \"Use when …\")"))
+
+    compat = fields.get("compatibility", "")
+    if compat.startswith("\x00"):
+        findings.append(Finding(
+            "error", "invalid-compatibility",
+            "compatibility must be a YAML string"))
+    elif len(compat) > 500:
+        findings.append(Finding(
+            "warning", "compatibility-too-long",
+            f"compatibility is {len(compat)} chars (spec max 500)"))
+    # Invalid YAML anywhere rejects the whole frontmatter at load
+    # time, not just in name/description.
+    for key in sorted(fields):
+        if key in ("name", "description", "compatibility"):
+            continue
+        if fields[key].startswith("\x00invalid:"):
+            findings.append(Finding(
+                "error", "invalid-frontmatter",
+                f"`{key}` is not valid YAML; a loader rejects the "
+                "whole frontmatter"))
+    metadata = fields.get("metadata", "")
+    if metadata and not metadata.startswith(("\x00", "{")) \
+            and ": " not in metadata and not metadata.endswith(":"):
+        findings.append(Finding(
+            "error", "invalid-metadata",
+            "metadata must be a map (`metadata:` with indented "
+            "keys), not a plain string"))
+    for key in sorted(set(fields) - KNOWN_KEYS):
+        findings.append(Finding(
+            "warning", "unknown-frontmatter-key",
+            f"unknown frontmatter key `{key}`; strict loaders "
+            "reject it — move custom data under `metadata:`"))
+    for key in _duplicate_keys(text):
+        findings.append(Finding(
+            "warning", "duplicate-frontmatter-key",
+            f"frontmatter key `{key}` is declared more than once; "
+            "loaders disagree on whether the first or last wins"))
+
+    body_lines = body.splitlines()
+    # A body that is only an HTML comment (even one containing a
+    # fence) has no instructions and no example.
+    visible_body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+    if not visible_body.strip():
+        # A trigger with no instructions loads and then improvises —
+        # worse than never loading. This is an error, not a warning.
+        findings.append(Finding(
+            "error", "empty-body",
+            "body is empty; the skill would load with no instructions"))
+    elif not re.search(r"(?m)^\s*(?:>\s*)?(?:```|~~~)|^ {4}\S|<pre[ >]",
+                       visible_body):
+        findings.append(Finding(
+            "warning", "no-example",
+            "no code block in the body; one copyable example beats "
+            "a paragraph of prose"))
+    if len(body_lines) > MAX_BODY_LINES:
+        findings.append(Finding(
+            "warning", "body-too-long",
+            f"body is {len(body_lines)} lines; over {MAX_BODY_LINES} "
+            "belongs in references/ loaded on demand"))
+
+    # Scan the body only: frontmatter mentioning TODO/<name> is a
+    # description of the skill, not an unfinished placeholder.
+    all_lines = text.lstrip("\ufeff").splitlines()
+    body_start = next(
+        (i for i, raw in enumerate(all_lines[1:], start=2)
+         if re.match(r"^---(\s+#.*)?\s*$", raw)), 1)
+    fence = None  # (char, length) of the open fenced code block
+    ref_defs, ref_used = {}, set()
+    ref_explicit = {}  # label -> first use line, for `[text][label]`
+    html_chunks = []  # (line_no, prose) for multi-line HTML tags
+    in_comment = False
+    # Multi-line / multi-backtick code spans are quoted text. Blank
+    # them (keeping newlines) before the per-line scan; single-
+    # backtick `scripts/…` references are collected first, with
+    # their line numbers, because those ARE checked.
+    body_text = "\n".join(all_lines[body_start:])
+    script_refs = []  # (line_no, ref)
+    def _blank_span(m):
+        ticks, content = m.group(1), m.group(2)
+        if ticks == "`":
+            line_no = body_start + 1 + body_text[:m.start()].count("\n")
+            # `` `python scripts/run.py --fast` `` and
+            # `` `$CLAUDE_SKILL_DIR/scripts/run.py` `` reference the
+            # same bundled file as a bare `scripts/run.py`.
+            cleaned = re.sub(
+                r"\$\{?\w+\}?/(?=(?:scripts|references|assets)/)",
+                "", content)
+            for ref in FENCE_PATH_RE.findall(cleaned):
+                script_refs.append((line_no, ref))
+        return "".join("\n" if c == "\n" else " " for c in m.group(0))
+    blanked = re.sub(r"(`+)(.+?)\1", _blank_span, body_text,
+                     flags=re.DOTALL)
+    scan_lines = blanked.splitlines()
+    raw_lines = body_text.splitlines()
+    # Command fences are instructions: a `scripts/…` path inside
+    # ```bash must exist, even though links/TODOs in fences are
+    # examples. Scan the raw lines with their own fence tracking
+    # (the blanked scan above cannot see inside backtick fences).
+    raw_fence = None  # (char, length, lang)
+    for idx, raw_line in enumerate(raw_lines):
+        fm = FENCE_RE.match(raw_line)
+        if raw_fence is None and fm and not (
+                fm.group(1).startswith("`") and "`" in fm.group(2)):
+            info = fm.group(2).strip().split()
+            raw_fence = (fm.group(1)[0], len(fm.group(1)),
+                         info[0].lower() if info else "")
+            continue
+        if raw_fence is not None and fm \
+                and fm.group(1)[0] == raw_fence[0] \
+                and len(fm.group(1)) >= raw_fence[1] \
+                and not fm.group(2).strip():
+            raw_fence = None
+            continue
+        if raw_fence is not None \
+                and raw_fence[2] not in EXAMPLE_FENCE_LANGS \
+                and "triggerkiln:ignore" not in raw_line:
+            cleaned = re.sub(
+                r"\$\{?\w+\}?/(?=(?:scripts|references|assets)/)",
+                "", raw_line)
+            for ref in FENCE_PATH_RE.findall(cleaned):
+                script_refs.append((body_start + 1 + idx, ref))
+    for idx, line in enumerate(scan_lines):
+        i = body_start + 1 + idx
+        raw_line = raw_lines[idx] if idx < len(raw_lines) else line
+        fence_match = FENCE_RE.match(line)
+        if fence is None and fence_match and not (
+                fence_match.group(1).startswith("`")
+                and "`" in fence_match.group(2)):
+            fence = (fence_match.group(1)[0],
+                     len(fence_match.group(1)))
+            continue
+        if fence is not None and fence_match \
+                and fence_match.group(1)[0] == fence[0] \
+                and len(fence_match.group(1)) >= fence[1] \
+                and not fence_match.group(2).strip():
+            fence = None
+            continue
+        if fence is not None:
+            # Code block contents are examples, not navigation or
+            # placeholders (a script teaching TODO handling is done).
+            continue
+        prose = line
+        # HTML comments are not navigation.
+        if in_comment:
+            if "-->" in prose:
+                prose = prose.split("-->", 1)[1]
+                in_comment = False
+            else:
+                continue
+        prose = re.sub(r"<!--.*?-->", "", prose)
+        if "<!--" in prose:
+            prose = prose.split("<!--", 1)[0]
+            in_comment = True
+        # Indented code block (4+ spaces, not a list item).
+        if re.match(r"^ {4}\S", prose) and not re.match(
+                r"^\s*[-*+]\s", prose):
+            continue
+        # Placeholder scan ignores link destinations/titles and
+        # reference definitions: `[TODO guide](references/TODO.md)`
+        # is a finished link, not a placeholder.
+        placeholder_prose = re.sub(r"\]\([^)]*\)", "]()", prose)
+        placeholder_prose = re.sub(
+            r"^\s*(?:>\s*)?\[[^\]]+\]:.*$", "", placeholder_prose)
+        angle = []
+        for am in ANGLE_PLACEHOLDER_RE.finditer(placeholder_prose):
+            m = am.group(1)
+            # `Array<string>` is a type, `<references/guide.md>` a
+            # path, `<my-widget>…</my-widget>` a custom element —
+            # none is an unfinished placeholder. `<your-name>`,
+            # `<YourName>`, `<API_KEY>` are.
+            if am.start() and (placeholder_prose[am.start() - 1]
+                               .isalnum()
+                               or placeholder_prose[am.start() - 1]
+                               == "_"):
+                continue
+            if (m.split()[0].lower() in HTML_TAGS or "," in m
+                    or "/" in m or "." in m
+                    or f"</{m.split()[0].lower()}>"
+                    in body_text.lower()):
+                continue
+            angle.append(m)
+        if (PLACEHOLDER_RE.search(placeholder_prose) or angle) \
+                and "triggerkiln:ignore" not in raw_line:
+            findings.append(Finding(
+                "warning", "placeholder-left",
+                f"unfinished placeholder: {raw_line.strip()[:80]}",
+                line=i))
+        html_chunks.append((i, prose))
+        if len(prose) > 20000 or prose.count("[") > 200:
+            continue  # pathological line: bracket regexes go quadratic
+        definition = REF_DEF_RE.match(prose)
+        if definition and not definition.group(1).startswith("^"):
+            label = " ".join(definition.group(1).split()).casefold()
+            dest = definition.group(2)
+            if dest is None and idx + 1 < len(scan_lines):
+                # Destination may sit on the next line.
+                nxt = scan_lines[idx + 1].strip()
+                m2 = re.match(r"^(<[^>]+>|\S+)", nxt)
+                dest = m2.group(1) if m2 else None
+            if dest:
+                ref_defs.setdefault(label, (dest, i))
+        else:
+            for m in REF_USE_RE.finditer(prose):
+                # `matrix[i][j]` is indexing, not a reference link.
+                if m.start() and (prose[m.start() - 1].isalnum()
+                                  or prose[m.start() - 1] in "_]"):
+                    continue
+                label = " ".join(
+                    (m.group(2) or m.group(1)).split()).casefold()
+                ref_used.add(label)
+                if any(ch.isalpha() for ch in label):
+                    ref_explicit.setdefault(label, i)
+            for label in SHORTCUT_REF_RE.findall(prose):
+                if not label.startswith("^"):
+                    ref_used.add(" ".join(label.split()).casefold())
+    # Inline links may span lines (`[guide](\nreferences/g.md)`);
+    # scan the joined prose and map matches back to line numbers.
+    joined = "\n".join(
+        chunk if chunk.count("[") <= 200 else ""
+        for _, chunk in html_chunks)
+    for regex in (LINK_RE, OUTER_LINK_RE):
+        for m in regex.finditer(joined):
+            raw_target = m.group(1)
+            line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+                if html_chunks else 1
+            if not _link_target(raw_target):
+                findings.append(Finding(
+                    "error", "dead-link",
+                    "link has an empty destination `[]()`",
+                    line=line_no))
+                continue
+            _check_link(skill_dir, _link_target(raw_target),
+                        line_no, findings)
+    # HTML links may span lines (`<a\n href=…>`) and use srcset.
+    for m in HTML_LINK_RE.finditer(joined):
+        attr = m.group(1).lower()
+        raw_target = next(
+            (g for g in m.groups()[1:] if g is not None), "")
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        if not raw_target.strip():
+            findings.append(Finding(
+                "error", "dead-link",
+                f"HTML {attr} has an empty destination",
+                line=line_no))
+            continue
+        targets = [raw_target]
+        if attr == "srcset":
+            targets = _srcset_targets(raw_target)
+        for target in targets:
+            _check_link(skill_dir,
+                        _link_target(html.unescape(target),
+                                     split_title=False),
+                        line_no, findings)
+    for line_no, raw_ref in dict.fromkeys(script_refs):
+        ref = _normalize_ref(raw_ref)
+        if ref is None:
+            continue  # template/placeholder, not a file
+        if any(ch in ref for ch in "*?["):
+            if not list(skill_dir.glob(ref)):
+                findings.append(Finding(
+                    "error", "missing-referenced-file",
+                    f"body references `{ref}` but nothing in the "
+                    "skill folder matches it", line=line_no))
+            continue
+        if _escapes(skill_dir, ref):
+            findings.append(Finding(
+                "error", "link-escapes-skill",
+                f"body references `{ref}` outside the skill "
+                "folder; it will break when the skill is copied",
+                line=line_no))
+        elif not (skill_dir / ref).exists():
+            findings.append(Finding(
+                "error", "missing-referenced-file",
+                f"body references `{ref}` but it is not in the "
+                "skill folder", line=line_no))
+    # A reference definition nobody uses is not navigation; one that
+    # is used points the agent at its destination exactly like an
+    # inline link, so it gets the same checks (reported at the
+    # definition line, where the fix belongs).
+    for label in sorted(ref_used & ref_defs.keys()):
+        raw_target, line_no = ref_defs[label]
+        _check_link(skill_dir, _link_target(raw_target), line_no,
+                    findings)
+    # `[guide][g]` with no `[g]: …` definition renders as literal
+    # brackets — the agent follows nothing. Shortcut `[guide]`
+    # without a definition is ordinary prose and stays clean.
+    for label in sorted(ref_explicit.keys() - ref_defs.keys()):
+        findings.append(Finding(
+            "error", "undefined-reference",
+            f"reference link `[{label}]` has no definition; "
+            "add a `[label]: path` line or use an inline link",
+            line=ref_explicit[label]))
+    return findings
+
+
+def smoke_test(skill_dir):
+    """Compile every bundled .py. Returns (checked, findings).
+
+    Compiles in memory: writing __pycache__ into someone's skill
+    folder (py_compile's default) pollutes their repo and fails on
+    read-only checkouts. A folder without SKILL.md is not a skill,
+    so `test` on the wrong directory fails instead of false-green.
+    """
+    skill_dir = _skill_dir(skill_dir)
+    if not (skill_dir / "SKILL.md").is_file():
+        return 0, [_missing_skill_md(skill_dir)]
+    try:
+        (skill_dir / "SKILL.md").read_bytes()
+    except OSError as exc:
+        return 0, [Finding("error", "missing-skill-md",
+                           f"SKILL.md exists but cannot be read: {exc}")]
+    skip = {"__pycache__", ".venv", "venv", "node_modules", ".git"}
+    # Walk manually, following symlinks: a symlinked script (or a
+    # symlinked scripts/ folder) is still bundled code the agent
+    # will run — rglob silently skips it, so a syntax error in the
+    # link target false-greens. Visited inodes stop symlink cycles.
+    scripts, visited = [], set()
+    for root, dirs, files in os.walk(skill_dir, followlinks=True):
+        try:
+            stat = os.stat(root)
+        except OSError:
+            dirs[:] = []
+            continue
+        if (stat.st_dev, stat.st_ino) in visited:
+            dirs[:] = []
+            continue
+        visited.add((stat.st_dev, stat.st_ino))
+        dirs[:] = sorted(d for d in dirs
+                         if d not in skip and not d.startswith("."))
+        scripts.extend(Path(root) / f for f in sorted(files)
+                       if f.lower().endswith((".py", ".pyw")))
+    scripts.sort()
+    findings = []
+    for script in scripts:
+        try:
+            # bytes input honours the source encoding cookie.
+            compile(script.read_bytes(), str(script), "exec")
+        except SyntaxError as exc:
+            findings.append(Finding(
+                "error", "script-does-not-compile",
+                f"{script.relative_to(skill_dir)}: {exc.msg} "
+                f"(line {exc.lineno})"))
+        except (OSError, ValueError) as exc:
+            findings.append(Finding(
+                "error", "script-does-not-compile",
+                f"{script.relative_to(skill_dir)}: {exc}"))
+    return len(scripts), findings
+
+def cmd_init(args):
+    if args.name in ("con", "prn", "aux", "nul") or re.fullmatch(
+            r"(?:com|lpt)[1-9]", args.name):
+        print(f"error: name `{args.name}` is a reserved Windows "
+              "device name; the folder cannot be created there",
+              file=sys.stderr)
+        return 2
+    if args.description and len(args.description) > MAX_DESC:
+        print(f"error: --description is {len(args.description)} "
+              f"chars (max {MAX_DESC}); lint would flag it",
+              file=sys.stderr)
+        return 2
+    if not NAME_RE.match(args.name) or len(args.name) > 64:
+        print(f"error: name `{args.name}` must be lowercase "
+              "letters/digits/hyphens, max 64 chars", file=sys.stderr)
+        return 2
+    target = Path(args.dir) / args.name if args.dir else Path(args.name)
+    md = target / "SKILL.md"
+    if md.is_symlink():
+        # Writing through a symlink would overwrite a file outside
+        # the skill folder; refuse even with --force.
+        print(f"error: {md} is a symlink; refusing to write "
+              "through it", file=sys.stderr)
+        return 2
+    if md.exists() and not args.force:
+        print(f"error: {md} already exists (use --force to overwrite)",
+              file=sys.stderr)
+        return 2
+    if args.description is not None and not args.description.strip():
+        print("error: --description must not be blank", file=sys.stderr)
+        return 2
+    description = args.description or (
+        f"TODO: say what {args.name} does. Use when the user asks for "
+        "TODO, before TODO, or whenever TODO comes up.")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "scripts").mkdir(exist_ok=True)
+        md.write_text(TEMPLATE.format(
+            name=args.name,
+            # Quote it: a raw description containing `:`, ` #`, a
+            # quote, or a newline would corrupt the frontmatter the
+            # skeleton is supposed to model correctly.
+            description=json.dumps(description, ensure_ascii=False),
+            title=args.name.replace("-", " ").title()), encoding="utf-8")
+    except OSError as exc:
+        print(f"error: cannot create {md}: {exc.strerror or exc}",
+              file=sys.stderr)
+        return 2
+    print(f"created {md}")
+    print(f"next: fill in the TODOs, then run: "
+          f"python3 triggerkiln.py lint {target}")
+    return 0
+
+
+def _report(findings, fmt, label):
+    errors = sum(1 for f in findings if f.severity == "error")
+    warnings = len(findings) - errors
+    if fmt == "json":
+        print(json.dumps({"skill": label, "errors": errors,
+                          "warnings": warnings,
+                          "findings": [f.as_dict() for f in findings]},
+                         indent=2))
+    else:
+        print(f"# TriggerKiln — {label}\n")
+        if not findings:
+            print("Clean. No errors, no warnings.")
+        else:
+            print(f"**{errors} error(s), {warnings} warning(s)**\n")
+            print("| Severity | Line | Check | Detail |")
+            print("|---|---|---|---|")
+            for f in findings:
+                detail = f.detail.replace("|", "\\|")
+                print(f"| {f.severity} | {f.line or ''} | `{f.check}` "
+                      f"| {detail} |")
+    return 1 if errors else 0
+
+
+def _check_path(raw):
+    """Return the skill folder for a CLI path, or None after printing
+    a fix-it hint. Exit-code contract: bad paths are usage errors."""
+    path = Path(raw)
+    if path.is_dir() or (path.is_file()
+                         and path.name.lower() == "skill.md"):
+        return _skill_dir(path)
+    if path.is_file():
+        print(f"error: {raw} is a file; pass the skill folder or "
+              "its SKILL.md", file=sys.stderr)
+    elif path.exists():
+        print(f"error: {raw} is not a directory", file=sys.stderr)
+    else:
+        print(f"error: no such file or directory: {raw}",
+              file=sys.stderr)
+    return None
+
+
+def cmd_lint(args):
+    folder = _check_path(args.path)
+    if folder is None:
+        return 2
+    try:
+        findings = lint_skill(folder)
+    except OSError as exc:
+        print(f"error: cannot read {folder / 'SKILL.md'}: "
+              f"{exc.strerror or exc}", file=sys.stderr)
+        return 2
+    code = _report(findings, args.format, args.path)
+    if args.strict and findings:
+        return 1
+    return code
+
+
+def cmd_test(args):
+    folder = _check_path(args.path)
+    if folder is None:
+        return 2
+    checked, findings = smoke_test(folder)
+    if args.format != "json":
+        print(f"checked {checked} Python file(s) under {args.path}")
+        if checked == 0 and not findings:
+            print("no bundled scripts — nothing to smoke-test")
+    if args.format == "json" or findings:
+        return _report(findings, args.format, args.path)
+    return 0
+
+def main(argv=None):
+    # Findings quote the user's own lines (CJK, emoji); a legacy
+    # Windows console encoding must not turn the report into a
+    # UnicodeEncodeError traceback.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(
+        prog="triggerkiln",
+        description="Scaffold and lint agent skills (SKILL.md folders).")
+    parser.add_argument("--version", action="version",
+                        version=f"triggerkiln {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init", help="generate a SKILL.md skeleton")
+    p.add_argument("name", help="skill name, lowercase-with-hyphens")
+    p.add_argument("--dir", help="parent directory (default: current)")
+    p.add_argument("--description", help="trigger description")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite an existing SKILL.md")
+    p.set_defaults(func=cmd_init)
+
+    for name, func, helptext in (
+            ("lint", cmd_lint, "validate a skill folder"),
+            ("test", cmd_test, "smoke-test bundled Python scripts")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("path", help="path to the skill folder")
+        p.add_argument("--format", choices=("markdown", "json"),
+                       default="markdown")
+        if name == "lint":
+            p.add_argument("--strict", action="store_true",
+                           help="warnings also fail (exit 1)")
+        p.set_defaults(func=func)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
