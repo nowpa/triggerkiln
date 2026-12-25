@@ -1,13 +1,56 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-25
 
+- Dead anchors warn: a `#fragment` matching no heading (or explicit
+  `id`/`name`) in `SKILL.md` or the Markdown file it points into is
+  a `dead-anchor` warning; a pure `[x](#setup)` link is no longer
+  misreported as an empty destination. Text fragments, routes,
+  dotted renderer ids, and line anchors stay unchecked.
+- A `TODO:` in a link title (`[guide](references/guide.md
+  "TODO: fill")`, inline or reference-style) is a placeholder
+  warning; a title about TODOs stays clean.
+- `<object data="assets/spec.pdf">` is existence-checked like
+  `<img src>`; `data=` on other tags is not a destination.
+- `triggerkiln:ignore` now exempts its line from every check
+  (links, script references, anchors, references), as documented —
+  previously only placeholders honoured it.
+- Only shell fences are treated as commands: a `scripts/…` path in
+  a python/json/yaml/no-language fence is an example. Inside a
+  shell fence, comments, `echo` strings, existence-guarded
+  optional files, and paths under other roots
+  (`${PROJECT_ROOT}/…`, `$HOME/…`) are not bundled references;
+  `$CLAUDE_SKILL_DIR/…` still is.
+- Multi-line YAML values parse: a quoted description wrapped over
+  two lines and flow collections (`allowed-tools: [` … `]`) are
+  legal, not `invalid-description`/`invalid-frontmatter`.
+- Missed-breakage round: an unpaired backtick no longer blanks
+  later paragraphs; double-backtick, `<code>`, and `<pre>` script
+  references are checked, as are `../` escapes and literal
+  absolute/home paths quoted as the skill's files; indented list
+  continuations are prose, not code; unclosed fences/comments
+  warn; directory/empty/non-executable reference targets are
+  flagged; existence is exact-case (`Guide.md` ≠ `guide.md`) on
+  every filesystem; a `%00` target is a finding, not a crash.
+- `test` compiles `.py` files in hidden folders too and refuses
+  non-regular files instead of hanging on a FIFO; `init` refuses
+  a symlinked skill directory, not just a symlinked `SKILL.md`.
+- The bundled skill copy now carries its own `LICENSE`, and the
+  README points at the release zip + `.sha256`.
 - Repository infrastructure: Dependabot updates for GitHub Actions,
   CODEOWNERS, dependency review on pull requests, full-SHA action
   pinning, and a tag-driven release workflow that packages the zip,
   publishes its SHA-256 checksum, and attests build provenance.
+- Tests: 69.
 
 ## 0.2.2 — 2026-12-25
+
+- Sync the bundled skill copy (`skills/trigger-kiln/scripts/`)
+  with the 0.2.1 fix; no behaviour change. (This section and the
+  0.2.1 section below correct an earlier changelog that credited
+  the rename hint to 0.2.2 and omitted 0.2.1.)
+
+## 0.2.1 — 2026-12-25
 
 - Windows/macOS: a lowercase `skill.md` is now reported with the
   rename hint instead of linting clean — case-insensitive

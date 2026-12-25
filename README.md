@@ -40,7 +40,9 @@ python3 triggerkiln.py lint examples/broken-skill
 
 Exit code is `1` when errors are found, `0` when clean, `2` on usage
 or IO errors — drop it in CI or a pre-commit hook so broken skills
-never ship.
+never ship. Prefer not to clone? Each
+[release](https://github.com/nowpa/triggerkiln/releases) attaches a
+zip plus its `.sha256` checksum.
 
 ## Usage
 
@@ -72,20 +74,28 @@ and rejects names agents cannot match. The generated skeleton passes
 - `description` present, 40–1024 chars (over 1024 is a warning), and says *when* to use the
   skill — that text is the trigger
 - every relative link — inline, reference-style (`[guide][g]` with a
-  `[g]: …` definition), or raw HTML (`<a href>`, `<img src>`) — and
+  `[g]: …` definition), or raw HTML (`<a href>`, `<img src>`,
+  `<object data>`) — and a `#fragment` that matches no heading in
+  the Markdown file it points into (or in `SKILL.md` itself) warns
+  instead of silently landing at the top; and
   every `` `scripts/…` `` / `` `references/…` `` / `` `assets/…` ``
   path mentioned in the body actually exists in the folder — and
   stays inside it, so the skill still works after being copied
   elsewhere — Windows-style `references\guide.md` paths resolve,
   `C:\…` absolute paths warn, a `[guide][g]` reference with no
   `[g]: …` definition is an error, and a `scripts/…` path inside a
-  command fence (```` ```bash ````) must exist because the agent
-  will run it (links shown as examples inside documentation fences
-  such as ```` ```markdown ```` are not navigation and are not
-  checked; append `triggerkiln:ignore` to exempt a line)
-- no leftover `TODO` / placeholder text (append `triggerkiln:ignore`
-  to a line to exempt it), at least one copyable code example, a
-  non-empty body, and a body under 500 lines (move the rest to
+  shell fence (```` ```bash ````, ```` ```sh ````, …) must exist
+  because the agent will run it — but a comment, an `echo` string,
+  an existence-guarded optional file, or a path under another root
+  (`${PROJECT_ROOT}/scripts/…`) is not a bundled reference, and
+  non-shell fences (```` ```python ````, ```` ```json ````, no
+  language) showing a path are examples, not commands. Append
+  `triggerkiln:ignore` to a line to exempt it from every check.
+- no leftover `TODO` / placeholder text — including in a link
+  title (`[guide](references/guide.md "TODO: fill")`); append
+  `triggerkiln:ignore` to a line to exempt it — at least one
+  copyable code example, a non-empty body, and a body under 500
+  lines (move the rest to
   `references/`)
 
 `test` compiles every bundled `.py` file in memory (nothing is
@@ -108,18 +118,29 @@ findings.
 ## Known limits
 
 - Frontmatter parsing is a deliberately small YAML subset
-  (`key: value`, quotes, folded `>` blocks) — exotic YAML such as
-  nested maps under `metadata:` is read shallowly, not validated.
+  (`key: value`, quotes including multi-line, folded `>` blocks,
+  flow collections) — exotic YAML such as nested maps under
+  `metadata:` is read shallowly, not validated.
 - Trigger-quality checks are heuristics (length, "use when" phrasing);
   they catch empty descriptions, not subtly wrong ones. Only real
   usage tells you whether a skill triggers at the right moments.
-- `test` compiles scripts; it does not execute them. Running unknown
-  skill code is your call, not a linter's.
+- `test` compiles bundled `.py` scripts (including in hidden
+  folders); it does not execute them, and non-Python scripts
+  (`.sh`, `.js`, shebang files) are not syntax-checked. Running
+  unknown skill code is your call, not a linter's.
 - One skill folder per invocation; loop in your CI for a whole repo.
-- Link anchors (`#heading`) are not resolved, and only
-  `scripts/` / `references/` / `assets/` paths in backticks or
-  command fences are existence-checked — a bare-prose path or a
-  `tools/…` path is not.
+- Anchor checking is conservative: only heading slugs and explicit
+  `id`/`name` anchors in Markdown targets are resolved
+  (case-insensitively); text fragments (`#:~:text=…`), routes
+  (`#/setup`), dotted renderer ids, and line anchors (`#L10`) are
+  left alone, so a renderer-specific anchor can still be dead
+  without a warning. Only `scripts/` / `references/` / `assets/`
+  paths in backticks or command fences are existence-checked — a
+  bare-prose path or a `tools/…` path is not: bare prose often
+  names examples, conventions, or another project's files, and
+  `tools/` is not a skill-spec folder, so flagging them would
+  train users to ignore the linter. Backticks or a command fence
+  are the "this file is bundled" signal.
 - Not a spec-conformance validator: name/folder mismatch and an
   over-1024 description are warnings here, unknown frontmatter keys
   warn instead of failing. For strict
@@ -145,7 +166,7 @@ trigger, and do its links still work?" — they compose, not compete.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 55 tests
+python3 -m unittest discover -s tests   # 69 tests
 ```
 
 ## License

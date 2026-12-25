@@ -127,7 +127,8 @@ class LintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = make_skill(tmp, text=text)
             (folder / "references").mkdir()
-            (folder / "references" / "guide.md").write_text("x")
+            (folder / "references" / "guide.md").write_text(
+                "# Guide\n\n## Section\n")
             (folder / "references" / "my file.md").write_text("x")
             self.assertEqual(triggerkiln.lint_skill(folder), [])
 
@@ -751,6 +752,268 @@ class CliTests(unittest.TestCase):
             start = time.time()
             triggerkiln.lint_skill(make_skill(tmp, text=text))
             self.assertLess(time.time() - start, 5)
+
+    def test_dead_anchor_warns_valid_anchor_is_clean(self):
+        # Must-flag: self and cross-file fragments naming no
+        # heading. Must-stay-clean: real headings (punctuation,
+        # duplicates, explicit ids), text fragments, line anchors,
+        # external fragments — and a pure `#fragment` is not an
+        # empty destination.
+        text = GOOD.format(name="my-skill") + (
+            "\n## Setup Steps!\n\n## Setup Steps\n\n"
+            "<a id=\"custom\"></a>\n\n"
+            "[ok](#setup-steps) [dup](#setup-steps-1) "
+            "[id](#custom) [file](references/guide.md#install) "
+            "[text](#:~:text=Setup) [line](references/guide.md#L3) "
+            "[ext](https://example.com/x.md#nope) [top](#) "
+            "[top2](#top) [fn](#fn-1) [quoted](#quoted-heading)\n\n"
+            "> ## Quoted Heading\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text(
+                "# Guide\n\n## Install\n", encoding="utf-8")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        bad = GOOD.format(name="my-skill") + (
+            "\n[dead](#no-such-heading) "
+            "[dead2](references/guide.md#nope) "
+            "<a href=\"#also-dead\">x</a>\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=bad)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text(
+                "# Guide\n", encoding="utf-8")
+            found = [f for f in triggerkiln.lint_skill(folder)
+                     if f.check == "dead-anchor"]
+            self.assertEqual(len(found), 3)
+            self.assertTrue(
+                all(f.severity == "warning" for f in found))
+
+    def test_todo_in_link_title_warns(self):
+        # Must-flag: TODO title on inline and reference links.
+        # Must-stay-clean: title about TODOs, TODO in destination
+        # or link text.
+        text = GOOD.format(name="my-skill") + (
+            "\n[a](references/guide.md \"TODO: fill title\") "
+            "[b][b]\n\n[b]: references/guide.md 'FIXME: later'\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text("x")
+            found = [f for f in triggerkiln.lint_skill(folder)
+                     if f.check == "placeholder-left"]
+            self.assertEqual(len(found), 2)
+        clean = GOOD.format(name="my-skill") + (
+            "\n[TODO guide](references/TODO.md "
+            "\"How TODO lists work\")\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "references").mkdir()
+            (folder / "references" / "TODO.md").write_text("x")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_object_data_is_checked(self):
+        # Must-flag: <object data> to a missing file.
+        # Must-stay-clean: existing/external/template data, and
+        # `data=` on a non-object tag is not a destination.
+        text = GOOD.format(name="my-skill") + (
+            "\n<object data=\"assets/missing.pdf\"></object>\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertIn("dead-link",
+                          checks(triggerkiln.lint_skill(folder)))
+        clean = GOOD.format(name="my-skill") + (
+            "\n<object data=\"assets/spec.pdf\"></object> "
+            "<object data=\"https://example.com/x.pdf\"></object> "
+            "<object data=\"{{ spec }}\"></object> "
+            "<div data=\"assets/missing.pdf\"></div>\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "assets").mkdir()
+            (folder / "assets" / "spec.pdf").write_bytes(b"x")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_bare_prose_paths_are_a_known_limit(self):
+        # Deliberate: bare prose often names examples, conventions,
+        # or another project's files, and `tools/` is not a skill
+        # spec folder. Backticks/command fences are the author's
+        # "this file is bundled" signal; without it we stay silent
+        # (documented in README known limits).
+        text = GOOD.format(name="my-skill") + (
+            "\nRun scripts/missing.py, read references/gone.md, "
+            "or use tools/helper.py from your own project.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_ignore_exempts_every_check_on_the_line(self):
+        # README promises `triggerkiln:ignore` exempts a line; it
+        # must cover links/scripts/anchors/references, not only
+        # placeholders. The same forms without it still flag.
+        text = GOOD.format(name="my-skill") + (
+            "\n[x](missing.md) <!-- triggerkiln:ignore -->\n"
+            "`scripts/missing.py` triggerkiln:ignore\n"
+            "[x][g] triggerkiln:ignore\n"
+            "<a href=\"missing.md\">y</a> triggerkiln:ignore\n"
+            "[x](#nope) triggerkiln:ignore\n"
+            "<object data=\"missing.pdf\"></object> "
+            "triggerkiln:ignore\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        bad = GOOD.format(name="my-skill") + "\n[x](missing.md)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=bad)
+            self.assertIn("dead-link",
+                          checks(triggerkiln.lint_skill(folder)))
+
+    def test_only_shell_fences_are_commands(self):
+        # python/json/no-language fences showing a path are trees,
+        # output, or config examples; a bash fence is an instruction.
+        for lang in ("python", "json", "yaml", "html", ""):
+            text = GOOD.format(name="my-skill") + (
+                f"\n```{lang}\nscripts/example.py\n```\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = make_skill(tmp, text=text)
+                self.assertEqual(triggerkiln.lint_skill(folder), [],
+                                 lang)
+        text = GOOD.format(name="my-skill") + (
+            "\n```bash\npython3 scripts/gone.py\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertIn("missing-referenced-file",
+                          checks(triggerkiln.lint_skill(folder)))
+
+    def test_bash_non_execution_contexts_are_clean(self):
+        text = GOOD.format(name="my-skill") + (
+            "\n```bash\n"
+            "# removed: scripts/old.py no longer ships\n"
+            "echo \"see scripts/example.py in your project\"\n"
+            "[ -f scripts/opt.py ] && python3 scripts/opt.py\n"
+            "python3 ${PROJECT_ROOT}/scripts/run.py\n"
+            "```\n\n`$HOME/scripts/run.py`\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        # The skill-dir variable still names this folder.
+        bad = GOOD.format(name="my-skill") + (
+            "\n`$CLAUDE_SKILL_DIR/scripts/gone.py`\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=bad)
+            self.assertIn("missing-referenced-file",
+                          checks(triggerkiln.lint_skill(folder)))
+
+    def test_multiline_yaml_values_parse(self):
+        text = (
+            "---\nname: my-skill\n"
+            "description: \"Do the thing properly and verify it. "
+            "Use when the user\n"
+            "  asks for the thing, before reporting it done.\"\n"
+            "allowed-tools: [\n  Read,\n  Grep\n]\n"
+            "metadata: {\n  author: nowpa\n}\n---\n\n"
+            "# Thing\n\n```bash\necho done\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        # A quote that never closes is still invalid YAML.
+        bad = text.replace("done.\"", "done.")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=bad)
+            self.assertIn("invalid-description",
+                          checks(triggerkiln.lint_skill(folder)))
+
+    def test_unpaired_backtick_does_not_swallow_later_paragraphs(self):
+        text = GOOD.format(name="my-skill") + (
+            "\nUse the ` key.\n\n[dead](missing.md)\n\n"
+            "TODO: finish this\n\nRun `code` now.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            found = checks(triggerkiln.lint_skill(
+                make_skill(tmp, text=text)))
+            self.assertIn("dead-link", found)
+            self.assertIn("placeholder-left", found)
+
+    def test_more_script_reference_forms_are_checked(self):
+        text = GOOD.format(name="my-skill") + (
+            "\n``scripts/gone.py`` <code>scripts/gone2.py</code> "
+            "<pre>python3 scripts/gone3.py</pre> "
+            "`../scripts/gone4.py` "
+            "`/home/alice/skill/scripts/gone5.py` "
+            "`~/scripts/gone6.py`\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            found = checks(triggerkiln.lint_skill(
+                make_skill(tmp, text=text)))
+            self.assertIn("missing-referenced-file", found)
+            self.assertIn("link-escapes-skill", found)
+            self.assertIn("absolute-reference", found)
+
+    def test_indented_continuation_and_unclosed_blocks(self):
+        text = GOOD.format(name="my-skill") + (
+            "\n- item\n\n    [dead](missing.md)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("dead-link", checks(triggerkiln.lint_skill(
+                make_skill(tmp, text=text))))
+        for extra, check in (
+                ("\n~~~bash\necho hi\n\n[dead](missing.md)\n",
+                 "unclosed-fence"),
+                ("\n<!-- oops\n\n[dead](missing.md)\n",
+                 "unclosed-comment")):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = make_skill(
+                    tmp, text=GOOD.format(name="my-skill") + extra)
+                self.assertIn(check, checks(
+                    triggerkiln.lint_skill(folder)))
+
+    def test_unusable_reference_targets(self):
+        text = GOOD.format(name="my-skill") + (
+            "\n[guide](references/) [empty](references/empty.md) "
+            "`scripts/run.py`\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            (folder / "references").mkdir()
+            (folder / "references" / "empty.md").write_text("")
+            (folder / "scripts" / "run.py").mkdir(parents=True)
+            found = checks(triggerkiln.lint_skill(folder))
+            self.assertIn("link-to-directory", found)
+            self.assertIn("empty-referenced-file", found)
+            self.assertIn("missing-referenced-file", found)
+
+    def test_nul_and_case_mismatch_are_findings_not_crashes(self):
+        text = GOOD.format(name="my-skill") + (
+            "\n[x](references/guide.md%00.png) "
+            "[y](references/Guide.md)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text("# G\n")
+            found = [f for f in triggerkiln.lint_skill(folder)
+                     if f.check == "dead-link"]
+            self.assertEqual(len(found), 2)
+
+    def test_smoke_test_hidden_dirs_and_init_dir_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp)
+            hidden = folder / "scripts" / ".hidden"
+            hidden.mkdir(parents=True)
+            (hidden / "run.py").write_text("def broken(:\n")
+            checked, findings = triggerkiln.smoke_test(folder)
+            self.assertEqual(checked, 1)
+            self.assertEqual(checks(findings),
+                             {"script-does-not-compile"})
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim"
+            victim.mkdir()
+            parent = Path(tmp) / "parent"
+            parent.mkdir()
+            try:
+                (parent / "my-skill").symlink_to(victim)
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "triggerkiln.py"),
+                 "init", "my-skill", "--dir", str(parent), "--force"],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertFalse((victim / "SKILL.md").exists())
 
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"

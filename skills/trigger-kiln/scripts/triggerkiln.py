@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Inline destinations may contain one level of balanced parentheses
@@ -41,7 +41,7 @@ OUTER_LINK_RE = re.compile(
 # Reference-style links: `[guide][g]` / `[guide][]` / `[guide]`, with
 # the destination on a `[g]: references/guide.md` definition line.
 REF_DEF_RE = re.compile(
-    r"^\s*(?:>\s*)?\[([^\]]{1,200})\]:[ \t]*(<[^>]+>|\S+)?")
+    r"^\s*(?:>\s*)?\[([^\]]{1,200})\]:[ \t]*(<[^>]+>|\S+)?[ \t]*(.*)$")
 REF_USE_RE = re.compile(r"(?<!\\)!?\[([^\]]{0,500})\]\[([^\]]{0,200})\]")
 SHORTCUT_REF_RE = re.compile(r"(?<!\\)!?\[([^\]]{1,500})\](?![\[(])")
 # Skills also embed raw HTML; an <a href> / <img src> is navigation
@@ -52,6 +52,14 @@ HTML_LINK_RE = re.compile(
     # expressions, not navigation destinations.
     r"<(?:[^>\"']|\"[^\"]*\"|'[^']*')+?"
     r"\s(href|src|srcset|poster)\s*=\s*"
+    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE | re.DOTALL)
+# `<object data="assets/spec.pdf">` embeds a file just like
+# `<img src>`; `data=` on any other tag is not a destination
+# (framework state, `<div data="…">`), so only object counts.
+OBJECT_DATA_RE = re.compile(
+    r"<object\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*?"
+    r"\sdata\s*=\s*"
     r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
     re.IGNORECASE | re.DOTALL)
 # Fenced code blocks: ``` or ~~~, any length >= 3. A four-backtick
@@ -69,8 +77,14 @@ FENCE_PATH_RE = re.compile(
     # link syntax being quoted, not a command being run.
     r"(?<![\w./\\(\[-])((?:\./)?(?:scripts|references|assets)"
     r"[/\\][^\s'\"`)\]}>]+)")
-EXAMPLE_FENCE_LANGS = {"markdown", "md", "text", "txt", "example",
-                       "diff", "mermaid"}
+# Only shell fences are instructions the agent runs. A python/json/
+# yaml/html/no-language fence showing `scripts/example.py` is a
+# directory tree, output sample, or config example — flagging it
+# trains users to ignore the linter.
+COMMAND_FENCE_LANGS = {"bash", "sh", "shell", "zsh", "fish",
+                       "console", "terminal", "shell-session",
+                       "powershell", "pwsh", "ps1", "cmd", "bat",
+                       "batch"}
 # `TODO:` / `todo:` is unfinished work; a skill *about* TODO
 # handling ("## TODO handling", "flag FIXME comments") is finished.
 PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|XXX)\s*[:(\-]", re.I)
@@ -152,6 +166,65 @@ class Finding:
                 "detail": self.detail, "line": self.line}
 
 
+def _quote_closed(value):
+    """True if a quoted scalar starting at value[0] closes."""
+    if value[0] == '"':
+        return re.search(r'(?<!\\)"', value[1:]) is not None
+    i = 1
+    while i < len(value):
+        if value[i] == "'":
+            if value[i + 1:i + 2] == "'":
+                i += 2  # '' is an escaped quote, not the end
+                continue
+            return True
+        i += 1
+    return False
+
+
+def _flow_balance(value):
+    """Open-bracket count of a flow collection, ignoring quotes."""
+    depth, quote = 0, None
+    for ch in value:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+    return depth
+
+
+def _is_multiline_start(value):
+    """A quoted scalar or flow collection that continues on the
+    next line — legal YAML (`description: "…` / `allowed-tools: [`),
+    not an unterminated value."""
+    if not value:
+        return False
+    if value[0] in "\"'":
+        return not _quote_closed(value)
+    return value[0] in "[{" and _flow_balance(value) > 0
+
+
+def _multiline_value(buffer):
+    """Parse a closed multi-line quoted scalar / flow collection."""
+    if buffer[0] in "\"'":
+        m = re.match(r'^("(?:[^"\\]|\\.)*"'
+                     r"|'(?:[^']|'')*')", buffer)
+        if not m:
+            return "\x00invalid:" + buffer
+        token = m.group(1)
+        if token[0] == '"':
+            try:
+                return json.loads(token)
+            except ValueError:
+                return "\x00invalid:" + buffer
+        return token[1:-1].replace("''", "'")
+    return "\x00non-string:" + buffer
+
+
 def parse_frontmatter(text):
     """Return (fields dict, body, error or None). Deliberately tiny YAML
     subset: `key: value` lines, quoted values, folded continuation lines
@@ -169,10 +242,23 @@ def parse_frontmatter(text):
     # and must never override (or substitute for) the top level.
     base_indent = None
     pending_block = None  # key awaiting indented block-scalar content
+    pending_multi = None  # [key, buffer, anchor] multi-line value
     anchors = {}  # YAML `&name value` / `*name` alias resolution
     for i, raw in enumerate(lines[1:], start=2):
         if re.match(r"^---(\s+#.*)?\s*$", raw):
+            if pending_multi:
+                fields[pending_multi[0]] = \
+                    "\x00invalid:" + pending_multi[1]
             return fields, "\n".join(lines[i:]), None
+        if pending_multi and raw.strip():
+            pending_multi[1] += " " + raw.strip()
+            if not _is_multiline_start(pending_multi[1]):
+                key, buffer, anchor = pending_multi
+                fields[key] = _multiline_value(buffer)
+                if anchor:
+                    anchors[anchor] = fields[key]
+                pending_multi = None
+            continue
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
@@ -201,8 +287,10 @@ def parse_frontmatter(text):
                 value = am.group(2).strip()
             if re.fullmatch(r"\*\S+", value):
                 value = anchors.get(value[1:], value)
-            quoted = re.match(r'^("(?:[^"\\]|\\.)*"|' + "'[^']*')"
-                              r'(?:\s+#.*)?$', value)
+            multi = value if _is_multiline_start(value) else None
+            quoted = re.match(
+                r'^("(?:[^"\\]|\\.)*"|' + r"'(?:[^']|'')*')"
+                r'(?:\s+#.*)?$', value)
             if quoted:
                 token = quoted.group(1)
                 if token[0] == '"':
@@ -244,12 +332,15 @@ def parse_frontmatter(text):
                     # or misread it as a name/description. An empty
                     # value is just missing, not non-string.
                     value = "\x00non-string:" + value
-            if re.fullmatch(r"[>|](?:[+-]?\d*|\d+[+-]?)", value):
+            if multi is not None:
+                fields[current] = ""
+                pending_multi = [current, multi, anchor]
+            elif re.fullmatch(r"[>|](?:[+-]?\d*|\d+[+-]?)", value):
                 fields[current] = ""
                 pending_block = current
             else:
                 fields[current] = value
-            if anchor:
+            if anchor and multi is None:
                 anchors[anchor] = fields[current]
         elif indent > (base_indent or 0) and current:
             # Continuation / folded block / nested mapping content:
@@ -316,6 +407,130 @@ def _link_target(raw, split_title=True):
     return unquote(target)
 
 
+def _link_parts(raw, split_title=True):
+    """Split a raw destination into (target, fragment, title).
+
+    `references/guide.md#setup "TODO: fill"` names a file, a heading
+    inside it, and a title — each is checked separately: the file
+    must exist, the heading must exist, and a TODO title is an
+    unfinished placeholder even though the destination is finished.
+    A pure `#setup` fragment targets this SKILL.md itself; it is
+    not an empty destination."""
+    text = raw.strip()
+    title = ""
+    if text[:1] in ("\"", "'"):
+        # Title only, empty destination: `[x]("TODO: fill")`.
+        end = text.find(text[0], 1)
+        return "", "", text[1:end] if end > 0 else text[1:]
+    if text.startswith("<") and ">" in text:
+        dest, rest = text[1:text.index(">")], text[text.index(">") + 1:]
+    elif split_title:
+        m = re.match(r"((?:\\.|[^\s\\])+)(?:\s+(.*))?$", text, re.DOTALL)
+        dest, rest = (m.group(1), m.group(2) or "") if m else (text, "")
+    else:
+        dest, rest = text, ""
+    rest = rest.strip()
+    if len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]:
+        title = rest[1:-1]
+    elif len(rest) >= 2 and rest[0] == "(" and rest[-1] == ")":
+        title = rest[1:-1]
+    fragment = ""
+    hash_m = re.search(r"(?<!\\)#", dest)
+    if hash_m:
+        fragment = unquote(dest[hash_m.end():])
+        dest = dest[:hash_m.start()]
+    return _link_target(dest, split_title=False), fragment, title
+
+
+def _slugify(heading):
+    """GitHub-style heading slug: lowercase, punctuation dropped,
+    spaces become hyphens, CJK/underscore kept."""
+    text = html.unescape(heading)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("`", "").strip().lower()
+    return re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE) \
+        .replace(" ", "-")
+
+
+def _anchor_targets(text):
+    """Heading slugs and explicit id/name anchors in a Markdown
+    document. Headings inside fenced code are examples, not
+    navigation targets, and frontmatter is not body."""
+    lines = text.lstrip("\ufeff").splitlines()
+    if lines and re.match(r"^---(\s+#.*)?\s*$", lines[0]):
+        for i in range(1, len(lines)):
+            if re.match(r"^---(\s+#.*)?\s*$", lines[i]):
+                lines = lines[i + 1:]
+                break
+    targets, counts = set(), {}
+    fence = None
+    prev = ""
+    for line in lines:
+        fm = FENCE_RE.match(line)
+        if fence is None and fm and not (
+                fm.group(1).startswith("`") and "`" in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            prev = ""
+            continue
+        if fence is not None:
+            if fm and fm.group(1)[0] == fence[0] \
+                    and len(fm.group(1)) >= fence[1] \
+                    and not fm.group(2).strip():
+                fence = None
+            prev = ""
+            continue
+        for am in re.finditer(
+                r"\b(?:id|name)\s*=\s*[\"']([^\"']+)[\"']", line):
+            targets.add(am.group(1).lower())
+        heading = None
+        # A heading inside a blockquote still renders and slugs.
+        bare = re.sub(r"^\s*(?:>\s?)+", "", line)
+        m = re.match(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", bare)
+        if m:
+            heading = m.group(1)
+        elif prev.strip() and re.match(r"^\s*(=+|-+)\s*$", line) \
+                and not re.match(r"^\s*(?:[-*+]|\d+[.)])\s", prev):
+            heading = prev.strip()  # setext heading
+        if heading is not None:
+            custom = re.search(r"\{#([\w-]+)\}\s*$", heading)
+            if custom:
+                targets.add(custom.group(1).lower())
+                heading = heading[:custom.start()]
+            slug = _slugify(heading)
+            if slug:
+                seen = counts.get(slug, 0)
+                counts[slug] = seen + 1
+                targets.add(slug if seen == 0 else f"{slug}-{seen}")
+        prev = line
+    return targets
+
+
+def _check_anchor(fragment, where, text, line, findings):
+    """Warn if a `#fragment` matches no heading in the target
+    Markdown. Conservative on purpose: text fragments
+    (`#:~:text=…`), routes (`#/setup`), dotted renderer ids, and
+    GitHub line anchors (`#L10`) are not heading slugs and are
+    left alone; matching is case-insensitive so a renderer that
+    preserves case is not flagged."""
+    frag = fragment
+    if frag.lower().startswith("user-content-"):
+        frag = frag[len("user-content-"):]
+    if not frag or not re.fullmatch(r"[\w-]+", frag, re.UNICODE):
+        return
+    if re.fullmatch(r"L\d+(?:-L?\d+)?", frag):
+        return
+    if frag.lower() == "top" or re.fullmatch(
+            r"fn-?\d+|fnref-?\d+", frag.lower()):
+        return  # browsers scroll to top; footnotes generate ids
+    if frag.lower() not in _anchor_targets(text):
+        findings.append(Finding(
+            "warning", "dead-anchor",
+            f"link anchor `#{fragment}` matches no heading in "
+            f"{where}; the link lands at the top instead",
+            line=line))
+
+
 def _srcset_targets(value):
     """Split a srcset attribute into URLs. A data: URI contains
     commas (`data:image/png;base64,iVBOR... 1x`) that are part of
@@ -357,11 +572,87 @@ def _normalize_ref(ref):
     return ref
 
 
-def _check_link(skill_dir, target, line, findings):
+def _exact_exists(skill_dir, target):
+    """Existence with exact case per path component. On
+    case-insensitive filesystems (Windows/macOS) `exists()` opens
+    `references/Guide.md` when the file is `guide.md`, and the
+    skill then breaks on Linux — same trap as lowercase skill.md."""
+    cur = Path(skill_dir)
+    for part in target.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        try:
+            entries = {e.name: e for e in cur.iterdir()}
+        except OSError:
+            return False
+        if part not in entries:
+            return False
+        cur = entries[part]
+    return cur.exists()
+
+
+def _command_refs(line, absolute=False):
+    """Bundled-file references a command line actually runs.
+
+    Not references: a comment (`# removed: scripts/old.py`), an
+    echo/printf string, a file guarded by an existence test
+    (`[ -f scripts/opt.py ] && python3 scripts/opt.py` — optional
+    by design), or a path under some other root
+    (`${PROJECT_ROOT}/scripts/run.py`, `$HOME/scripts/run.py` —
+    only the skill-dir variables name this folder)."""
+    stripped = line.strip()
+    if stripped.startswith("#"):
+        return []
+    if re.match(r"(?:echo|printf)\b", stripped) \
+            and "&&" not in line and ";" not in line:
+        return []
+    line = re.split(r"\s+#", line, maxsplit=1)[0]
+    guards = {g.removeprefix("./") for g in re.findall(
+        r"(?:\[\s+|test\s+)-[fe]\s+[\"']?([^\s\"';\]]+)", line)}
+    cleaned = re.sub(
+        r"\$\{?(?:CLAUDE_SKILL_DIR|SKILL_DIR)\}?/"
+        r"(?=(?:scripts|references|assets)/)", "", line)
+    refs = [ref for ref in FENCE_PATH_RE.findall(cleaned)
+            if ref.removeprefix("./") not in guards]
+    # `../scripts/gone.py` escapes the skill folder.
+    refs += re.findall(
+        r"(?<![\w./\\-])(\.\./(?:scripts|references|assets)"
+        r"[/\\][^\s'\"`)\]}>]+)", cleaned)
+    if absolute:
+        # A literal absolute/home path quoted as the skill's file
+        # (`/home/alice/skill/scripts/run.py`, `~/scripts/run.py`,
+        # `C:\Users\alice\scripts\run.py`) will not travel. Only
+        # in backticks/<code>: in a shell fence an absolute path
+        # is a deliberate system path.
+        refs += re.findall(
+            r"(?<![\w.:/-])((?:[A-Za-z]:[\\/]|~/|/(?!/))"
+            r"[^\s'\"`)\]}>]*?(?:scripts|references|assets)"
+            r"[/\\][^\s'\"`)\]}>]+)", cleaned)
+    return refs
+
+
+def _check_link(skill_dir, target, line, findings, fragment="",
+                self_text=""):
     """Append a finding if a link destination (already normalized by
     _link_target) is absolute, escapes the skill, or does not exist.
-    External URLs and pure fragments are not ours to check."""
-    if not target or target.startswith("//"):
+    External URLs are not ours to check; a fragment is checked
+    against the headings of the Markdown file it points into (or
+    this SKILL.md for a pure `#fragment`)."""
+    if "\x00" in target:
+        findings.append(Finding(
+            "error", "dead-link",
+            "link target contains a NUL byte (`%00`); no such file",
+            line=line))
+        return
+    if not target:
+        if fragment:
+            _check_anchor(fragment, "SKILL.md", self_text, line,
+                          findings)
+        return
+    if target.startswith("//"):
         return
     if any(tok in target for tok in ("${", "{{", "{%", "<", ">")):
         return  # template expression, filled in at render time
@@ -405,10 +696,37 @@ def _check_link(skill_dir, target, line, findings):
                 "error", "dead-link",
                 f"link target `{target}` matches nothing in the "
                 "skill folder", line=line))
-    elif not (skill_dir / target).exists():
+    elif not _exact_exists(skill_dir, target):
         findings.append(Finding(
             "error", "dead-link",
             f"link target `{target}` does not exist", line=line))
+    else:
+        dest = skill_dir / target
+        if dest.is_dir() and target.endswith("/"):
+            findings.append(Finding(
+                "warning", "link-to-directory",
+                f"link target `{target}` is a directory, not a "
+                "file the agent can read", line=line))
+        elif dest.is_file() \
+                and target.lower().endswith((".md", ".markdown")):
+            try:
+                if dest.stat().st_size == 0:
+                    findings.append(Finding(
+                        "warning", "empty-referenced-file",
+                        f"link target `{target}` is empty",
+                        line=line))
+            except OSError:
+                pass
+        if fragment \
+                and target.lower().endswith((".md", ".markdown")) \
+                and dest.is_file():
+            try:
+                target_text = dest.read_text(
+                    encoding="utf-8-sig", errors="replace")
+            except OSError:
+                return
+            _check_anchor(fragment, f"`{target}`", target_text,
+                          line, findings)
 
 
 def _skill_dir(path):
@@ -658,7 +976,7 @@ def lint_skill(skill_dir):
         (i for i, raw in enumerate(all_lines[1:], start=2)
          if re.match(r"^---(\s+#.*)?\s*$", raw)), 1)
     fence = None  # (char, length) of the open fenced code block
-    ref_defs, ref_used = {}, set()
+    ref_defs, ref_used, ref_ignored = {}, set(), set()
     ref_explicit = {}  # label -> first use line, for `[text][label]`
     html_chunks = []  # (line_no, prose) for multi-line HTML tags
     in_comment = False
@@ -667,36 +985,56 @@ def lint_skill(skill_dir):
     # backtick `scripts/…` references are collected first, with
     # their line numbers, because those ARE checked.
     body_text = "\n".join(all_lines[body_start:])
-    script_refs = []  # (line_no, ref)
-    def _blank_span(m):
-        ticks, content = m.group(1), m.group(2)
-        if ticks == "`":
-            line_no = body_start + 1 + body_text[:m.start()].count("\n")
-            # `` `python scripts/run.py --fast` `` and
-            # `` `$CLAUDE_SKILL_DIR/scripts/run.py` `` reference the
-            # same bundled file as a bare `scripts/run.py`.
-            cleaned = re.sub(
-                r"\$\{?\w+\}?/(?=(?:scripts|references|assets)/)",
-                "", content)
-            for ref in FENCE_PATH_RE.findall(cleaned):
-                script_refs.append((line_no, ref))
-        return "".join("\n" if c == "\n" else " " for c in m.group(0))
-    blanked = re.sub(r"(`+)(.+?)\1", _blank_span, body_text,
-                     flags=re.DOTALL)
-    scan_lines = blanked.splitlines()
     raw_lines = body_text.splitlines()
+
+    def _line_ignored(line_no):
+        # `triggerkiln:ignore` exempts the whole line — every
+        # check, not just placeholders.
+        idx = line_no - body_start - 1
+        return 0 <= idx < len(raw_lines) \
+            and "triggerkiln:ignore" in raw_lines[idx]
+
+    script_refs = []  # (line_no, ref)
+    direct_refs = set()  # `./scripts/run.py` run directly (needs +x)
+
+    def _collect_refs(content, line_no, absolute=False):
+        for ref in _command_refs(content, absolute=absolute):
+            script_refs.append((line_no, ref))
+        for ref in re.findall(
+                r"(?:^|[\s;&|])(\./(?:scripts|references|assets)"
+                r"/[^\s'\"`)\]}>]+)", content):
+            direct_refs.add(ref.removeprefix("./"))
+
+    def _blank_span(m):
+        content = m.group(2)
+        line_no = body_start + 1 + body_text[:m.start()].count("\n")
+        # `` `python scripts/run.py --fast` ``, the double-backtick
+        # form, and `` `$CLAUDE_SKILL_DIR/scripts/run.py` `` all
+        # reference the same bundled file as a bare `scripts/run.py`.
+        # Three or more backticks is a fence, handled by the fence
+        # scan (shell fences only).
+        if len(m.group(1)) <= 2 and not _line_ignored(line_no):
+            _collect_refs(content, line_no, absolute=True)
+        return "".join("\n" if c == "\n" else " " for c in m.group(0))
+    # A code span does not cross a paragraph break: an unpaired
+    # backtick in one paragraph must not blank the dead links and
+    # TODOs in the paragraphs after it.
+    blanked = re.sub(r"(`+)((?:(?!\n[ \t]*\n).)+?)\1", _blank_span,
+                     body_text, flags=re.DOTALL)
+    scan_lines = blanked.splitlines()
     # Command fences are instructions: a `scripts/…` path inside
     # ```bash must exist, even though links/TODOs in fences are
     # examples. Scan the raw lines with their own fence tracking
     # (the blanked scan above cannot see inside backtick fences).
-    raw_fence = None  # (char, length, lang)
+    raw_fence = None  # (char, length, lang, open_line)
     for idx, raw_line in enumerate(raw_lines):
         fm = FENCE_RE.match(raw_line)
         if raw_fence is None and fm and not (
                 fm.group(1).startswith("`") and "`" in fm.group(2)):
             info = fm.group(2).strip().split()
             raw_fence = (fm.group(1)[0], len(fm.group(1)),
-                         info[0].lower() if info else "")
+                         info[0].lower() if info else "",
+                         body_start + 1 + idx)
             continue
         if raw_fence is not None and fm \
                 and fm.group(1)[0] == raw_fence[0] \
@@ -705,13 +1043,20 @@ def lint_skill(skill_dir):
             raw_fence = None
             continue
         if raw_fence is not None \
-                and raw_fence[2] not in EXAMPLE_FENCE_LANGS \
+                and raw_fence[2] in COMMAND_FENCE_LANGS \
                 and "triggerkiln:ignore" not in raw_line:
-            cleaned = re.sub(
-                r"\$\{?\w+\}?/(?=(?:scripts|references|assets)/)",
-                "", raw_line)
-            for ref in FENCE_PATH_RE.findall(cleaned):
-                script_refs.append((body_start + 1 + idx, ref))
+            _collect_refs(raw_line, body_start + 1 + idx)
+    if raw_fence is not None:
+        # Everything after an unclosed fence renders as code; the
+        # instructions below it never reach the agent as prose.
+        findings.append(Finding(
+            "warning", "unclosed-fence",
+            "fenced code block opened here is never closed; the "
+            "rest of the body renders as code",
+            line=raw_fence[3]))
+    prev_blank = True
+    prev_nonblank_list = False
+    comment_start = None
     for idx, line in enumerate(scan_lines):
         i = body_start + 1 + idx
         raw_line = raw_lines[idx] if idx < len(raw_lines) else line
@@ -744,10 +1089,20 @@ def lint_skill(skill_dir):
         if "<!--" in prose:
             prose = prose.split("<!--", 1)[0]
             in_comment = True
-        # Indented code block (4+ spaces, not a list item).
+            comment_start = i
+        # Indented code block (4+ spaces, not a list item) — but
+        # indented code cannot interrupt a paragraph, and a list
+        # continuation indented 4 spaces is prose the agent reads,
+        # dead links and all.
         if re.match(r"^ {4}\S", prose) and not re.match(
                 r"^\s*[-*+]\s", prose):
-            continue
+            if prev_blank and not prev_nonblank_list:
+                prev_blank = False
+                prev_nonblank_list = False
+                continue
+            if re.match(r"^\s*(?:python3?|sh|bash|\./|scripts/)",
+                        prose) and not _line_ignored(i):
+                _collect_refs(prose.strip(), i)
         # Placeholder scan ignores link destinations/titles and
         # reference definitions: `[TODO guide](references/TODO.md)`
         # is a finished link, not a placeholder.
@@ -785,14 +1140,19 @@ def lint_skill(skill_dir):
         if definition and not definition.group(1).startswith("^"):
             label = " ".join(definition.group(1).split()).casefold()
             dest = definition.group(2)
+            title_rest = definition.group(3) or ""
             if dest is None and idx + 1 < len(scan_lines):
                 # Destination may sit on the next line.
                 nxt = scan_lines[idx + 1].strip()
-                m2 = re.match(r"^(<[^>]+>|\S+)", nxt)
+                m2 = re.match(r"^(<[^>]+>|\S+)[ \t]*(.*)$", nxt)
                 dest = m2.group(1) if m2 else None
+                title_rest = m2.group(2) if m2 else ""
             if dest:
-                ref_defs.setdefault(label, (dest, i))
+                _, _, title = _link_parts(
+                    f"{dest} {title_rest}".strip())
+                ref_defs.setdefault(label, (dest, i, title))
         else:
+            line_labels = set()
             for m in REF_USE_RE.finditer(prose):
                 # `matrix[i][j]` is indexing, not a reference link.
                 if m.start() and (prose[m.start() - 1].isalnum()
@@ -801,29 +1161,74 @@ def lint_skill(skill_dir):
                 label = " ".join(
                     (m.group(2) or m.group(1)).split()).casefold()
                 ref_used.add(label)
+                line_labels.add(label)
                 if any(ch.isalpha() for ch in label):
                     ref_explicit.setdefault(label, i)
             for label in SHORTCUT_REF_RE.findall(prose):
                 if not label.startswith("^"):
-                    ref_used.add(" ".join(label.split()).casefold())
+                    folded = " ".join(label.split()).casefold()
+                    ref_used.add(folded)
+                    line_labels.add(folded)
+            if "triggerkiln:ignore" in raw_line:
+                ref_ignored |= line_labels
+        if prose.strip():
+            prev_blank = False
+            prev_nonblank_list = bool(re.match(
+                r"^\s*(?:[-*+]|\d+[.)])\s", prose))
+        else:
+            prev_blank = True
+    if in_comment:
+        findings.append(Finding(
+            "warning", "unclosed-comment",
+            "HTML comment opened here is never closed; the rest "
+            "of the body is commented out", line=comment_start))
     # Inline links may span lines (`[guide](\nreferences/g.md)`);
     # scan the joined prose and map matches back to line numbers.
     joined = "\n".join(
         chunk if chunk.count("[") <= 200 else ""
         for _, chunk in html_chunks)
+    # `<code>scripts/run.py</code>` / `<pre>python3 scripts/run.py
+    # </pre>` reference bundled files like backticks do.
+    for m in re.finditer(r"<(code|pre)\b[^>]*>(.*?)</\1>", joined,
+                         re.IGNORECASE | re.DOTALL):
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        if _line_ignored(line_no):
+            continue
+        inner = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
+        for offset, inner_line in enumerate(inner.splitlines()):
+            _collect_refs(inner_line, line_no + offset,
+                          absolute=True)
+    def _title_placeholder(title, line_no):
+        # The destination may be finished while its title is not:
+        # `[guide](references/guide.md "TODO: fill")`. A title
+        # *about* TODOs ("How TODO lists work") stays clean, as
+        # does a TODO in the destination or link text.
+        if title and PLACEHOLDER_RE.search(title) \
+                and not _line_ignored(line_no):
+            findings.append(Finding(
+                "warning", "placeholder-left",
+                f"unfinished placeholder in link title: "
+                f"{title[:80]}", line=line_no))
+
     for regex in (LINK_RE, OUTER_LINK_RE):
         for m in regex.finditer(joined):
             raw_target = m.group(1)
             line_no = html_chunks[joined[:m.start()].count("\n")][0] \
                 if html_chunks else 1
-            if not _link_target(raw_target):
+            if _line_ignored(line_no):
+                continue
+            target, fragment, title = _link_parts(raw_target)
+            _title_placeholder(title, line_no)
+            if not target and not fragment \
+                    and not raw_target.strip().startswith(("#", "?")):
                 findings.append(Finding(
                     "error", "dead-link",
                     "link has an empty destination `[]()`",
                     line=line_no))
                 continue
-            _check_link(skill_dir, _link_target(raw_target),
-                        line_no, findings)
+            _check_link(skill_dir, target, line_no, findings,
+                        fragment=fragment, self_text=text)
     # HTML links may span lines (`<a\n href=…>`) and use srcset.
     for m in HTML_LINK_RE.finditer(joined):
         attr = m.group(1).lower()
@@ -831,6 +1236,8 @@ def lint_skill(skill_dir):
             (g for g in m.groups()[1:] if g is not None), "")
         line_no = html_chunks[joined[:m.start()].count("\n")][0] \
             if html_chunks else 1
+        if _line_ignored(line_no):
+            continue
         if not raw_target.strip():
             findings.append(Finding(
                 "error", "dead-link",
@@ -841,11 +1248,41 @@ def lint_skill(skill_dir):
         if attr == "srcset":
             targets = _srcset_targets(raw_target)
         for target in targets:
-            _check_link(skill_dir,
-                        _link_target(html.unescape(target),
-                                     split_title=False),
-                        line_no, findings)
+            dest, fragment, _ = _link_parts(
+                html.unescape(target), split_title=False)
+            _check_link(skill_dir, dest, line_no, findings,
+                        fragment=fragment, self_text=text)
+    for m in OBJECT_DATA_RE.finditer(joined):
+        raw_target = next(
+            (g for g in m.groups() if g is not None), "")
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        if _line_ignored(line_no):
+            continue
+        if not raw_target.strip():
+            findings.append(Finding(
+                "error", "dead-link",
+                "HTML object data has an empty destination",
+                line=line_no))
+            continue
+        dest, fragment, _ = _link_parts(
+            html.unescape(raw_target), split_title=False)
+        _check_link(skill_dir, dest, line_no, findings,
+                    fragment=fragment, self_text=text)
     for line_no, raw_ref in dict.fromkeys(script_refs):
+        if "\x00" in raw_ref:
+            findings.append(Finding(
+                "error", "missing-referenced-file",
+                "body reference contains a NUL byte (`%00`)",
+                line=line_no))
+            continue
+        if re.match(r"(?:[A-Za-z]:[\\/]|~/|/)", raw_ref):
+            findings.append(Finding(
+                "warning", "absolute-reference",
+                f"body references `{raw_ref}` by absolute path; "
+                "it will not travel with the copied skill folder",
+                line=line_no))
+            continue
         ref = _normalize_ref(raw_ref)
         if ref is None:
             continue  # template/placeholder, not a file
@@ -862,23 +1299,49 @@ def lint_skill(skill_dir):
                 f"body references `{ref}` outside the skill "
                 "folder; it will break when the skill is copied",
                 line=line_no))
-        elif not (skill_dir / ref).exists():
+        elif not _exact_exists(skill_dir, ref):
             findings.append(Finding(
                 "error", "missing-referenced-file",
                 f"body references `{ref}` but it is not in the "
                 "skill folder", line=line_no))
+        elif (skill_dir / ref).is_dir() \
+                or not (skill_dir / ref).is_file():
+            findings.append(Finding(
+                "error", "missing-referenced-file",
+                f"body references `{ref}` but it is not a regular "
+                "file in the skill folder", line=line_no))
+        elif (skill_dir / ref).stat().st_size == 0 \
+                and Path(ref).name != "__init__.py":
+            findings.append(Finding(
+                "warning", "empty-referenced-file",
+                f"body references `{ref}` but it is empty",
+                line=line_no))
+        elif ref in direct_refs and os.name == "posix" \
+                and not os.access(skill_dir / ref, os.X_OK):
+            findings.append(Finding(
+                "warning", "script-not-executable",
+                f"`./{ref}` is run directly but is not "
+                "executable; chmod +x it or run it via python3",
+                line=line_no))
     # A reference definition nobody uses is not navigation; one that
     # is used points the agent at its destination exactly like an
     # inline link, so it gets the same checks (reported at the
     # definition line, where the fix belongs).
     for label in sorted(ref_used & ref_defs.keys()):
-        raw_target, line_no = ref_defs[label]
-        _check_link(skill_dir, _link_target(raw_target), line_no,
-                    findings)
+        raw_target, line_no, title = ref_defs[label]
+        if label in ref_ignored or _line_ignored(line_no):
+            continue
+        _title_placeholder(title, line_no)
+        dest, fragment, _ = _link_parts(raw_target)
+        _check_link(skill_dir, dest, line_no, findings,
+                    fragment=fragment, self_text=text)
     # `[guide][g]` with no `[g]: …` definition renders as literal
     # brackets — the agent follows nothing. Shortcut `[guide]`
     # without a definition is ordinary prose and stays clean.
     for label in sorted(ref_explicit.keys() - ref_defs.keys()):
+        if label in ref_ignored \
+                or _line_ignored(ref_explicit[label]):
+            continue
         findings.append(Finding(
             "error", "undefined-reference",
             f"reference link `[{label}]` has no definition; "
@@ -919,13 +1382,22 @@ def smoke_test(skill_dir):
             dirs[:] = []
             continue
         visited.add((stat.st_dev, stat.st_ino))
-        dirs[:] = sorted(d for d in dirs
-                         if d not in skip and not d.startswith("."))
+        # Hidden folders are bundled too (`scripts/.hidden/run.py`
+        # is still code the agent runs); only VCS/venv/vendor
+        # trees are skipped.
+        dirs[:] = sorted(d for d in dirs if d not in skip)
         scripts.extend(Path(root) / f for f in sorted(files)
                        if f.lower().endswith((".py", ".pyw")))
     scripts.sort()
     findings = []
     for script in scripts:
+        if not script.is_file():
+            # A FIFO/device named *.py would hang read_bytes().
+            findings.append(Finding(
+                "error", "script-does-not-compile",
+                f"{script.relative_to(skill_dir)}: not a regular "
+                "file"))
+            continue
         try:
             # bytes input honours the source encoding cookie.
             compile(script.read_bytes(), str(script), "exec")
@@ -958,6 +1430,12 @@ def cmd_init(args):
         return 2
     target = Path(args.dir) / args.name if args.dir else Path(args.name)
     md = target / "SKILL.md"
+    if target.is_symlink() or (target / "scripts").is_symlink():
+        # Writing through a symlinked skill folder (or scripts/)
+        # would create files outside where the user pointed.
+        print(f"error: {target} is a symlink; refusing to write "
+              "through it", file=sys.stderr)
+        return 2
     if md.is_symlink():
         # Writing through a symlink would overwrite a file outside
         # the skill folder; refuse even with --force.
