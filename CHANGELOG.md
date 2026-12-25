@@ -15,7 +15,7 @@
   directly-run scripts need +x and a usable shebang.
 - References: `allowed-tools`/`hooks` script references, `@path`
   mentions, footnote definitions, CSS `url()`, meta refresh,
-  `<base href>`, one level into referenced guides (links resolve
+  `<base href>`, two levels into referenced guides (links resolve
   relative to the guide), and bundled scripts' own string
   references / `scripts.*` imports are checked. Directory,
   empty, FIFO, oversized, unreadable, non-UTF-8, and invalid-JSON
@@ -59,24 +59,6 @@
   verification steps, and an honest competitor table
   (vercel-labs/skills scaffold/config, skill-creator
   evals/benchmarks, openai/skills quick_validate). CI adds macOS.
-- Audit rounds 8+ (A/B/C audits of the candidate): tool-spec
-  unwrapping (`Bash(…)` commands, `Read`/`Edit` files, `Write`
-  destinations, grep patterns), hooks `command:` chunks and
-  flow-form event/danger checks, absolute/escaping references
-  in allowed-tools/hooks, cross-line `&&`/`||` guards, quoted
-  and double-slash guard paths, echo/printf redirect and
-  pandoc `-o` creation, conditional/cwd-scoped creation with
-  same-segment self-exemption removed, brace expansion in
-  fences (templates in prose), root/`bin/`/`tools/`/`hooks/`/
-  `docs/`/`templates/` references, shell-order variables,
-  flow-bracket mismatch and plain-scalar indicators, guides in
-  any folder (first 50 scanned, code spans/comments blanked),
-  soft-prose downgrade for dead links, secret-shape errors
-  with redacted details, dangerous fence commands, script/data
-  URL and credential-URL warnings, documented argparse flags,
-  trigger negation/over-broad/multilingual (Wenn/Quand/когда/
-  כאשר/เมื่อ/…), `init` ancestor-symlink refusal and random
-  exclusive temp file.
 - Audit round 7 (A/B/C static audits of the candidate):
   nested frontmatter containers (`effort: {level: high}`,
   `metadata` list-of-maps, deep duplicate keys/aliases/merge
@@ -102,7 +84,66 @@
   `metadata:`); oversized SKILL.md/guide/compile inputs are
   capped instead of read whole; referenced JSON rejects
   NaN/Infinity/BOM and deep nesting without crashing.
-- Tests: 97.
+- Audit rounds 8+ (A/B/C audits of the candidate): tool-spec
+  unwrapping (`Bash(…)` commands, `Read`/`Edit` files, `Write`
+  destinations, grep patterns), hooks `command:` chunks and
+  flow-form event/danger checks, absolute/escaping references
+  in allowed-tools/hooks, cross-line `&&`/`||` guards, quoted
+  and double-slash guard paths, echo/printf redirect and
+  pandoc `-o` creation, conditional/cwd-scoped creation with
+  same-segment self-exemption removed, brace expansion in
+  fences (templates in prose), root/`bin/`/`tools/`/`hooks/`/
+  `docs/`/`templates/` references, shell-order variables,
+  flow-bracket mismatch and plain-scalar indicators, guides in
+  any folder (first 50 scanned, code spans/comments blanked),
+  soft-prose downgrade for dead links, secret-shape errors
+  with redacted details, dangerous fence commands, script/data
+  URL and credential-URL warnings, documented argparse flags,
+  trigger negation/over-broad/multilingual (Wenn/Quand/когда/
+  כאשר/เมื่อ/…), `init` ancestor-symlink refusal and random
+  exclusive temp file.
+- Audit round 9 (A/B/C static audits, reproduced before
+  fixing): secrets are never `triggerkiln:ignore`-suppressible
+  and are scanned in every shipped text file (guides, assets,
+  `.env`, vendor) with payment-key/Telegram/Basic-auth/
+  token-URL/passphrase shapes; dangerous-command covers
+  two-step download-then-execute (checksum-verified stays
+  clean), `eval`/`source <(curl…)`, pipe-through-tee,
+  base64-pipe-shell, long-flag `rm`, `Remove-Item`, `dd` to a
+  disk, backtick and indented commands; over-broad
+  `allowed-tools` (bare `Bash`/`Write`, `Read(**)`, `mcp__*`,
+  wildcard interpreter) and incomplete hooks (`type: http`
+  without `url:`) warn; YAML anchor/tag alone on a line and
+  explicit-key duplicates parse; placeholder link destinations
+  warn while bare domains/SCP/localhost stay external; bare
+  `LICENSE-MIT`-style license files are checked; auto-exec
+  config (Makefile/Dockerfile/conftest/`*.pth`/composite
+  action/VS Code/mise/just/Taskfile, nested forms) warns;
+  body token budget warns over ~60k chars; `.exe`/versioned
+  interpreters and preload flag files (`node -r …`) are
+  checked while inline-code argv is not; gitignore `*` no
+  longer crosses `/`, nested/parent-repo ignore files and
+  directory-negation semantics apply, `.gitattributes`
+  last-match wins; nested SKILL.md/empty dirs/case-NFC
+  collisions scan the whole tree; vendor scripts compile in
+  `test` and `checked` counts successes; closing HTML tags
+  are not absolute links; 68 check ids, AST-guarded against
+  the README table with severity sets.
+- Audit round 14 (A/B/C paired must-flag/must-clean):
+  secret shapes cover quoted/JSON/XML/block-scalar keys,
+  placeholder-prefix values, fragment/query tokens, and
+  credential files by name, while identifier references and
+  exact placeholders stay clean; download-then-execute is
+  tracked across fences/guides/scripts/hooks with
+  file-scoped checksum verification; interpreter/flag arity
+  (fish, rg/grep/jq/yq, cat/wc, uv, magick, Select-String),
+  YAML merge-key expansion, NFC labels/footnotes, gitignore
+  character classes/escapes, nested auto-exec config, and
+  over-broad allowed-tools variants are checked. Repo
+  hygiene: README.zh-TW, ACCESSIBILITY.md,
+  .well-known/security.txt, .github/labels.yml (mirrors the
+  remote 17 labels), and the OpenSSF Scorecard workflow.
+- Tests: 99.
 
 ## 0.2.5 — 2026-12-25
 

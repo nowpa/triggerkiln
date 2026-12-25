@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/nowpa/triggerkiln)](https://github.com/nowpa/triggerkiln/releases)
 [![License: MIT](https://img.shields.io/github/license/nowpa/triggerkiln)](LICENSE)
 
-**Forge agent skills that actually trigger.** An agent decides whether
+**Forge agent skills that actually trigger.** [繁體中文](README.zh-TW.md) An agent decides whether
 to load your skill from its `name` and `description` alone, then
 follows whatever files the body points at. TriggerKiln scaffolds new
 skills and lints existing ones for the quiet breakage in between:
@@ -12,7 +12,8 @@ invalid names, trigger descriptions too vague to fire, dead links,
 referenced scripts that were never copied, leftover TODOs.
 
 Zero dependencies — Python 3.9+ standard library only (CI tests
-3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS). No network,
+3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS — the macOS
+job runs in CI but is not yet a required branch-protection check). No network,
 no telemetry, your files never leave your machine.
 
 ## See it in 10 seconds
@@ -34,7 +35,7 @@ python3 triggerkiln.py lint examples/broken-skill
 | Severity | Line | Check | Detail |
 |---|---|---|---|
 | error |  | `invalid-name` | name `Broken_Skill` must be ASCII lowercase letters/digits separated by single hyphens (no leading/trailing hyphen or `--`), max 64 chars (agents match skills by this name) |
-| warning |  | `description-too-short` | description is 17 chars; under 40 rarely gives the agent enough signal to trigger |
+| warning |  | `description-too-short` | description has 16 effective chars (17 raw); under 40 rarely gives the agent enough signal to trigger |
 | warning |  | `no-trigger-phrasing` | description never says when to use the skill (try starting with "Use when …") |
 | warning |  | `no-example` | no code block in the body; one copyable example beats a paragraph of prose |
 | warning | 8 | `placeholder-left` | unfinished placeholder: TODO: write the actual instructions. |
@@ -209,48 +210,53 @@ the `SKILL.md` file itself.
 
 ## Check ids
 
-All 59 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import, existence-guarded, or soft-prose-context (same line says never/removed/for example/optional/deprecated/create) `missing-referenced-file` is a warning; `link-escapes-skill` is an error for referenced paths and a warning for unreferenced symlinks found in the folder scan; under `test`, `empty-referenced-file` and `link-to-directory` are upgraded to errors):
+All 68 rule ids `lint`/`test` can emit (severity varies by context for the `error/warning` rows: soft-prose or existence-guarded references, unreferenced symlinks, and footnote definitions downgrade to warnings; under `test`, `empty-referenced-file` and `link-to-directory` are upgraded to errors):
 
 | Check | Severity |
 |---|---|
 | `absolute-link` | warning |
 | `absolute-reference` | warning |
 | `auto-exec-config` | warning |
+| `bidi-control` | warning |
 | `body-too-long` | warning |
 | `body-too-thin` | warning |
+| `bundled-junk-file` | warning |
 | `case-collision` | warning |
 | `compatibility-too-long` | warning |
 | `dangerous-command` | warning |
 | `dangling-symlink` | warning |
 | `dead-anchor` | warning |
-| `dead-link` | error |
+| `dead-link` | error/warning |
 | `description-angle-brackets` | warning |
-| `documented-flag-missing` | warning |
 | `description-repetitive` | warning |
 | `description-too-long` | warning |
 | `description-too-short` | warning |
+| `documented-flag-missing` | warning |
 | `duplicate-frontmatter-key` | warning |
+| `duplicate-reference-definition` | warning |
 | `empty-body` | error |
 | `empty-bundled-dir` | warning |
+| `empty-image-alt` | warning |
 | `empty-referenced-file` | warning |
+| `excluded-referenced-file` | warning |
 | `frontmatter` | error |
 | `invalid-compatibility` | error |
 | `invalid-description` | error |
 | `invalid-encoding` | error |
 | `invalid-frontmatter` | error |
-| `invalid-frontmatter-type` | warning |
-| `invalid-frontmatter-value` | warning |
-| `invalid-metadata` | error |
+| `invalid-frontmatter-type` | error/warning |
+| `invalid-frontmatter-value` | error/warning |
+| `invalid-metadata` | error/warning |
 | `invalid-name` | error |
 | `io-error` | error |
 | `large-referenced-file` | warning |
 | `line-too-long` | warning |
-| `link-escapes-skill` | error |
+| `link-escapes-skill` | error/warning |
 | `link-to-directory` | warning |
 | `link-via-parent-folder` | warning |
 | `missing-description` | error |
 | `missing-name` | error |
-| `missing-referenced-file` | error |
+| `missing-referenced-file` | error/warning |
 | `missing-skill-md` | error |
 | `name-dir-mismatch` | warning |
 | `nested-skill-md` | warning |
@@ -259,16 +265,20 @@ All 59 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmat
 | `not-regular-file` | warning |
 | `placeholder-left` | warning |
 | `referenced-file-encoding` | warning |
+| `referenced-file-invalid-data` | warning |
 | `referenced-file-invalid-json` | warning |
 | `referenced-file-unreadable` | warning |
 | `script-does-not-compile` | error |
 | `script-not-executable` | warning |
-| `secret-in-skill` | error |
 | `script-shebang` | warning |
+| `secret-in-skill` | error |
 | `skill-md-too-large` | error |
+| `skill-too-large` | warning |
 | `unclosed-comment` | warning |
 | `unclosed-fence` | warning |
-| `undefined-reference` | error |
+| `undefined-reference` | error/warning |
+| `unicode-normalization` | warning |
+| `unknown-fence-language` | warning |
 | `unknown-frontmatter-key` | warning |
 | `windows-reserved-name` | warning |
 | `windows-unsafe-name` | warning |
@@ -313,14 +323,38 @@ findings.
   f-string templates or sibling imports. TODO markers inside
   bundled scripts are not scanned. Unreferenced bundled files
   are not reported as orphans.
+- Thinner checks, one line each: `empty-image-alt` warns on
+  `![](…)`; `unknown-fence-language` flags near-miss shell
+  fence languages; `line-too-long` skips pathological lines;
+  `bidi-control` flags Trojan-Source controls;
+  `unicode-normalization` flags NFC/NFD-only path matches;
+  `excluded-referenced-file` flags gitignore/export-ignore
+  exclusions; `large-referenced-file` caps guide/data scans;
+  `documented-flag-missing` compares body flags to argparse;
+  `auto-exec-config` flags bundled lifecycle config.
 - One skill folder per invocation; loop in your CI for a whole repo.
 - Secret scanning is high-confidence shapes only (GitHub/AWS/API
-  keys, private-key blocks, credential assignments) in SKILL.md;
-  it is not a general secret scanner. Documented-flag checking
-  covers argparse `add_argument` flags on lines naming the
-  script. Image alt-text quality, license SPDX validity, and
-  description/body semantic agreement are not checked. Bundled
-  binaries/archives are not inspected beyond existence/size.
+  and payment keys, Telegram/Basic-auth/JWT shapes, private-key
+  blocks, credential assignments, token-bearing URLs) across
+  every shipped text file — SKILL.md, guides, scripts, `.env`,
+  vendor — and is never suppressed by `triggerkiln:ignore`
+  (neither is `bidi-control`); it is not a general secret
+  scanner and cannot see split/obfuscated credentials.
+  Dangerous-command scanning covers fences, inline code,
+  indented blocks, guides, and bundled scripts (download-then-
+  execute, pipe-to-shell, root deletes); a checksum-verified
+  download is clean. Documented-flag checking covers argparse
+  `add_argument` flags on lines naming the script. Empty image
+  alt text warns (`empty-image-alt`); alt-text *quality*,
+  license SPDX validity, and description/body semantic
+  agreement are not checked. Bundled binaries/archives are not
+  inspected beyond existence/size. Auto-execution config
+  bundled in the folder (Makefile, Dockerfile, conftest.py,
+  `*.pth`, composite `action.yml`, `.vscode/tasks.json`,
+  `.claude/` settings/commands, mise/just/Taskfile, hooks
+  dirs) warns as `auto-exec-config`. Over-broad
+  `allowed-tools` grants (bare `Bash`/`Write`, `Read(**)`,
+  `mcp__*`, wildcard interpreter grants) warn.
 - Anchor checking is conservative: only heading slugs and explicit
   `id`/`name` anchors in Markdown targets are resolved
   (case-insensitively); text fragments (`#:~:text=…`), routes
@@ -355,7 +389,7 @@ findings.
 
 ## How it compares
 
-Checked 2026-12-25. The official validator asks "does it conform?",
+Checked 2026-12-26. The official validator asks "does it conform?",
 the skills CLI asks "can it install?", TriggerKiln asks "will it
 trigger, and do its links still work?" — they compose, not compete.
 
@@ -374,20 +408,50 @@ skill-creator with `init_skill.py` scaffolding and a
 `quick_validate.py` frontmatter validator (PyYAML; five allowed
 fields, no `compatibility`) — the same frontmatter-only scope as
 Anthropic's, and likewise no dead-link or placeholder checks.
-Direct linters also exist (checked 2026-12-25: skillsaw,
-agent-skill-linter, skilllint, agent-skill-lint with SARIF
-output, ccorniuk/skill-lint, Skillland, and skill-check); TriggerKiln's niche is trigger quality plus dead
-references in one zero-dependency file. The vercel-labs/skills
+Direct linters also exist. Selected direct-linter star
+counts checked 2026-12-26 (re-checked on release day; stars
+move; this is a selection, not a census):
+[agent-sh/agnix](https://github.com/agent-sh/agnix)
+531★ (broad agent-config linter: LSP, autofix, SARIF — wider
+than skills alone),
+[agent-ecosystem/skill-validator](https://github.com/agent-ecosystem/skill-validator)
+283★ (spec validation plus link/reference checks),
+[thedaviddias/skill-check](https://github.com/thedaviddias/skill-check)
+196★, [alint-dev/alint](https://github.com/alint-dev/alint)
+174★, [hermes-labs-ai/lintlang](https://github.com/hermes-labs-ai/lintlang)
+159★, [skillland-io/skills](https://github.com/skillland-io/skills)
+158★, [stbenjam/skillsaw](https://github.com/stbenjam/skillsaw)
+80★,
+[skillland-io/skill-validator](https://github.com/skillland-io/skill-validator)
+71★,
+[William-Yeh/agent-skill-linter](https://github.com/William-Yeh/agent-skill-linter)
+12★, and
+[ccorniuk/skill-lint](https://github.com/ccorniuk/skill-lint)
+1★. TriggerKiln has no autofix, LSP, or SARIF output today;
+its niche is trigger quality plus dead references, secret and
+dangerous-command shapes, and auto-exec config in one
+zero-dependency offline file. The vercel-labs/skills
 CLI's `check`/`sync` and any telemetry
 are registry/install-side concerns, not local skill linting.
 TriggerKiln's static checks compose with all of the above: run it
 in CI on every commit, and use evals to measure what static
 analysis cannot.
 
+## Roadmap
+
+Recorded from user/friend feedback, not yet shipped and not
+claimed above: trigger-collision checking across a skills
+directory, token-budget reporting per skill, `--target`
+loader profiles, `--fix` for mechanical findings, a GitHub
+Action and pre-commit hook definition, and packaging
+(PyPI/Homebrew) — each needs its own design/false-positive
+budget before it lands. Cross-skill collision and packaging
+are deferred, not silently absent.
+
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 97 tests
+python3 -m unittest discover -s tests   # 99 tests
 ```
 
 ## License
@@ -396,4 +460,12 @@ MIT — see [LICENSE](LICENSE). Contributing:
 [CONTRIBUTING.md](CONTRIBUTING.md); security:
 [SECURITY.md](SECURITY.md); support: [SUPPORT.md](SUPPORT.md);
 code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md);
-changes: [CHANGELOG.md](CHANGELOG.md).
+changes: [CHANGELOG.md](CHANGELOG.md);
+[繁體中文](README.zh-TW.md);
+[accessibility](ACCESSIBILITY.md);
+[security.txt](.well-known/security.txt) (repo copy; the
+reporting channel is SECURITY.md). Label definitions live in
+`.github/labels.yml` (sync to the remote is a maintainer step);
+OpenSSF Scorecard runs from `.github/workflows/scorecard.yml`
+on pushes to `main` — no score is claimed until its first
+published run.

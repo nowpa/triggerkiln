@@ -18,9 +18,16 @@ runnable example behind it.
 
 ## Maintainer releases
 
-Bump `__version__` in `triggerkiln.py` and the bundled skill copy,
-date the `## X.Y.Z — unreleased` section in `CHANGELOG.md`
-with the release date, bump `CITATION.cff` to the same version, run the full test suite, then push a matching `vX.Y.Z` tag.
+One project per day (Asia/Taipei); only tag on the
+coordinator-designated release date, and push `main` and the tag
+in the same batch so the bundled skill's blob/raw links for the
+new version never 404. Bump `__version__` in `triggerkiln.py`,
+sync the bundled skill copy byte-identical (`cmp`), date the
+`## X.Y.Z — unreleased` section in `CHANGELOG.md` with the
+release date, set `CITATION.cff` version and `date-released` to
+match, re-check competitor star counts live, verify demo output
+verbatim, dogfood `lint skills/trigger-kiln --strict`, run the
+full test suite, then push a matching `vX.Y.Z` tag.
 The release workflow re-runs the tests, verifies that the tag,
 `--version`, and changelog section agree, packages the zip and its
 SHA-256 checksum, attests the zip's build provenance, and creates

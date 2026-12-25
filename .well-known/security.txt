@@ -1,0 +1,5 @@
+Contact: https://github.com/nowpa/triggerkiln/security/advisories/new
+Expires: 2027-12-26T00:00:00.000Z
+Preferred-Languages: en, zh
+Canonical: https://raw.githubusercontent.com/nowpa/triggerkiln/main/.well-known/security.txt
+Policy: https://github.com/nowpa/triggerkiln/blob/main/SECURITY.md
