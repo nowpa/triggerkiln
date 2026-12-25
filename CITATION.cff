@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use TriggerKiln, please cite it as below."
+title: "TriggerKiln"
+abstract: "Scaffold and lint agent skills (SKILL.md folders): trigger descriptions, dead links, missing scripts, placeholders. Zero dependencies, Python 3.9+."
+authors:
+  - name: "nowpa"
+license: MIT
+repository-code: "https://github.com/nowpa/triggerkiln"
+version: "0.2.6"

@@ -15,4 +15,4 @@ Harassment, threats, discrimination, sexualised comments, doxxing, spam, or repe
 
 ## Enforcement
 
-Maintainers may edit or remove content, close issues or pull requests, and restrict participation when this code is broken. Report a problem through a repository issue unless it involves private information or security; for those, use the private channel in `SECURITY.md`.
+Maintainers may edit or remove content, close issues or pull requests, and restrict participation when this code is broken. Report a problem through a repository issue unless it involves private information or security; for those, use the private channel in [SECURITY.md](SECURITY.md). For help, see [SUPPORT.md](SUPPORT.md).

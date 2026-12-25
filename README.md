@@ -18,6 +18,9 @@ no telemetry, your files never leave your machine.
 ## See it in 10 seconds
 
 ```bash
+# A clone tracks the development branch; for a pinned version
+# use a release zip below. There is no PyPI package — do not
+# `pip install triggerkiln` (any such package is not this project).
 git clone https://github.com/nowpa/triggerkiln.git
 cd triggerkiln
 python3 triggerkiln.py lint examples/broken-skill
@@ -30,7 +33,7 @@ python3 triggerkiln.py lint examples/broken-skill
 
 | Severity | Line | Check | Detail |
 |---|---|---|---|
-| error |  | `invalid-name` | name `Broken_Skill` must be lowercase letters/digits/hyphens, max 64 chars (agents match skills by this name) |
+| error |  | `invalid-name` | name `Broken_Skill` must be ASCII lowercase letters/digits separated by single hyphens (no leading/trailing hyphen or `--`), max 64 chars (agents match skills by this name) |
 | warning |  | `description-too-short` | description is 17 chars; under 40 rarely gives the agent enough signal to trigger |
 | warning |  | `no-trigger-phrasing` | description never says when to use the skill (try starting with "Use when …") |
 | warning |  | `no-example` | no code block in the body; one copyable example beats a paragraph of prose |
@@ -49,9 +52,10 @@ zip plus its `.sha256` checksum:
 
 ```bash
 # download triggerkiln-X.Y.Z.zip and .zip.sha256 from the release, then:
-sha256sum -c triggerkiln-X.Y.Z.zip.sha256   # Linux/macOS
+sha256sum -c triggerkiln-X.Y.Z.zip.sha256   # Linux
+shasum -a 256 -c triggerkiln-X.Y.Z.zip.sha256   # macOS
 # Windows PowerShell: Get-FileHash triggerkiln-X.Y.Z.zip -Algorithm SHA256
-unzip triggerkiln-X.Y.Z.zip
+unzip triggerkiln-X.Y.Z.zip   # Windows: Expand-Archive triggerkiln-X.Y.Z.zip
 cd triggerkiln-X.Y.Z
 python3 triggerkiln.py lint examples/broken-skill
 ```
@@ -79,8 +83,8 @@ under `--dir`) and nothing else. It refuses to overwrite an
 existing `SKILL.md` (pass `--force`; symlinked or hardlinked
 targets are refused even then) and rejects names agents cannot
 match, including Windows reserved names. The generated skeleton
-passes `lint` with no errors — only TODO warnings until you fill
-it in. A `--description` that is short, placeholder, or missing
+passes `lint` with no errors — exactly 6 TODO warnings until you
+fill it in. A `--description` that is short, placeholder, or missing
 trigger phrasing warns on stderr at creation time.
 
 Exit codes:
@@ -92,12 +96,17 @@ Exit codes:
 | 2 | Usage/IO error: bad path, invalid `init` name, existing skeleton without `--force`, bad flags |
 
 With `--format json`, stdout is one JSON object:
-`{"skill": <path as given>, "errors": n, "warnings": n,
-"findings": [{"severity", "check", "detail", "line"}, …]}` —
-`line` is 1-based or `null`. `test --format json` adds
-`"checked": n` (Python files compiled), so a clean run that
-checked nothing is distinguishable from one that checked ten.
-IO failures keep the same schema with a single `io-error` finding.
+`{"schema_version": 1, "skill": <path as given>, "errors": n,
+"warnings": n, "findings": [{"severity", "check", "detail",
+"line", "file"}, …]}` — `line` is 1-based or `null`, and `file`
+is the skill-relative source of the finding (`SKILL.md`, or a
+referenced guide/script such as `references/guide.md`).
+`test --format json` adds `"checked": n` (Python files
+compiled), so a clean run that checked nothing is
+distinguishable from one that checked ten; `test` has no
+`--strict` flag (only `lint` does). IO failures keep the same
+schema with a single `io-error` finding (`checked: 0` for
+`test`).
 
 `lint` checks:
 
@@ -106,10 +115,15 @@ IO failures keep the same schema with a single `io-error` finding.
   misleading "no frontmatter" or a silent pass), and the file is
   named `SKILL.md` exactly (a lowercase `skill.md` that works on
   Windows/macOS gets a rename hint before Linux CI rejects it)
-- frontmatter exists, is closed, and has a valid `name` (lowercase,
-  hyphens, ≤64 chars) matching the folder name (mismatch is a warning)
-- `description` present, 40–1024 chars (over 1024 is a warning), and says *when* to use the
-  skill — that text is the trigger
+- frontmatter exists, is closed, and has a valid `name`: ASCII
+  lowercase letters/digits separated by single hyphens (no
+  leading/trailing hyphen, no `--`), ≤64 chars, matching the
+  folder name (mismatch is a warning)
+- `description` present and says *when* to use the skill — that
+  text is the trigger. Length is counted on `description` +
+  `when_to_use` combined: under 40 *effective* chars (CJK counts
+  double; emoji, zero-width, and punctuation padding do not
+  count) warns, and over 1024 combined chars warns
 - every relative link — inline (including two-level-parenthesis
   destinations like `references/a(b(c)).md`), reference-style
   (`[guide][g]` with a `[g]: …` definition, even wrapped across
@@ -141,7 +155,9 @@ IO failures keep the same schema with a single `io-error` finding.
   (```` ```python ````, ```` ```json ````, no language) showing a
   path are examples, not commands. Append `triggerkiln:ignore` to a
   body line to exempt that line from the body checks (it does not
-  affect frontmatter or whole-skill checks). The scan also covers
+  affect frontmatter or whole-skill checks; the marker is
+  case-sensitive, and the pre-rename `skillkiln:ignore` is still
+  accepted as a deprecated alias). The scan also covers
   `allowed-tools`/`hooks` script references, `paths:` globs,
   heredoc bodies (content, not commands), existence-guard scope
   (`[ -f x ] && run x` is optional; `; run x` and `|| run x` are
@@ -191,7 +207,7 @@ the `SKILL.md` file itself.
 
 ## Check ids
 
-All 54 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import `missing-referenced-file` is a warning):
+All 55 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import, existence-guarded, or soft-prose-context (same line says never/removed/for example/optional/deprecated/create) `missing-referenced-file` is a warning; `link-escapes-skill` is an error for referenced paths and a warning for unreferenced symlinks found in the folder scan; under `test`, `empty-referenced-file` and `link-to-directory` are upgraded to errors):
 
 | Check | Severity |
 |---|---|
@@ -243,6 +259,7 @@ All 54 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmat
 | `script-does-not-compile` | error |
 | `script-not-executable` | warning |
 | `script-shebang` | warning |
+| `skill-md-too-large` | error |
 | `unclosed-comment` | warning |
 | `unclosed-fence` | warning |
 | `undefined-reference` | error |
@@ -266,9 +283,13 @@ findings.
   flow collections, anchors/aliases, `!!str` tags) checked against
   the agentskills.io specification as of 2026-12-25. Known loader
   keys beyond the spec's six fields (`model`, `hooks`,
-  `when_to_use`, …) are accepted silently — strict spec loaders
-  reject them; unknown keys warn. Exotic YAML beyond the subset
-  is read shallowly.
+  `when_to_use`, `allowed-tools`, …) are accepted silently —
+  strict spec loaders reject them. Top-level `version`,
+  `author`, and `homepage` are *not* loader keys and warn as
+  unknown (move them under `metadata:`), as do other unknown
+  keys. `disallowed-tools` references are not existence-checked
+  (a forbidden command's file need not exist). Exotic YAML
+  beyond the subset is read shallowly.
 - Trigger-quality checks are heuristics (length, "use when" phrasing);
   they catch empty descriptions, not subtly wrong ones. Only real
   usage tells you whether a skill triggers at the right moments.
@@ -298,7 +319,10 @@ findings.
   names examples, conventions, or another project's files, and
   `tools/` is not a skill-spec folder, so flagging them would
   train users to ignore the linter. Backticks or a command fence
-  are the "this file is bundled" signal.
+  are the "this file is bundled" signal. A footnote definition
+  that is plain prose (not a path or URL) is likewise not
+  checked; bare domains (`example.com/guide`) are treated as
+  external, not as dead local links.
 - A citation-style `[Doe][jones]` with no `[jones]: …` definition
   is reported as an undefined reference, because in Markdown that
   is what it renders as; append `triggerkiln:ignore` to the line
@@ -327,7 +351,8 @@ trigger, and do its links still work?" — they compose, not compete.
 | Runtime | Python 3.9+, zero deps, single file, offline | Python 3.11+, install required (click, StrictYAML) | Python + PyYAML | Node.js ≥22.20 (`npx` fetch needs network) |
 | CI | Exit 0/1/2, `--strict`, JSON | CLI validate | Script exit codes | Not a skill validator |
 
-[openai/skills](https://github.com/openai/skills) ships its own
+[openai/skills](https://github.com/openai/skills) (now
+deprecated upstream) ships its own
 skill-creator with `init_skill.py` scaffolding and a
 `quick_validate.py` frontmatter validator (PyYAML; five allowed
 fields, no `compatibility`) — the same frontmatter-only scope as
@@ -339,11 +364,13 @@ analysis cannot.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 93 tests
+python3 -m unittest discover -s tests   # 95 tests
 ```
 
 ## License
 
 MIT — see [LICENSE](LICENSE). Contributing:
 [CONTRIBUTING.md](CONTRIBUTING.md); security:
-[SECURITY.md](SECURITY.md); changes: [CHANGELOG.md](CHANGELOG.md).
+[SECURITY.md](SECURITY.md); support: [SUPPORT.md](SUPPORT.md);
+code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md);
+changes: [CHANGELOG.md](CHANGELOG.md).

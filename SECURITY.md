@@ -18,3 +18,15 @@ only asks for a private channel, without any details of the flaw.
 
 Include the smallest input that reproduces the problem and what you
 expected instead. There is no bounty program.
+
+## Threat model and data handling
+
+TriggerKiln reads only the skill folder it is pointed at, never
+executes inspected code, and makes no network calls. It collects
+no data, has no telemetry or accounts, and writes only the
+`init` skeleton (atomically, refusing symlinked/hardlinked
+targets). Crafted inputs are treated as hostile: oversized
+files, symlink escapes, pathological lines, and deeply nested
+structures are bounded or reported instead of crashing, hanging,
+or escaping the folder. Deleting your data is deleting the
+folder — nothing is stored anywhere else.

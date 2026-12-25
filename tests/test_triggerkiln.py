@@ -1419,7 +1419,7 @@ class CliTests(unittest.TestCase):
         # Legal forms stay clean: YAML \\x escape, !!str tag,
         # allowed-tools list, calver version.
         self.assertEqual(lint_fm(
-            "allowed-tools: [Read, Grep]\nversion: 2026-12-25\n",
+            "allowed-tools: [Read, Grep]\nmetadata:\n  version: 2026-12-25\n",
             desc='"Use \\x41 when the user asks for the thing '
                  'to be done properly."'), [])
         self.assertEqual(lint_fm(
@@ -1707,6 +1707,171 @@ class CliTests(unittest.TestCase):
             self.assertFalse(
                 [f for f in findings if f.severity == "error"],
                 findings)
+
+    def test_audit_round_seven_must_flag_and_clean(self):
+        # Paired must-flag / must-clean cases from the A/B/C
+        # static audits of the v0.2.6 candidate.
+        def lint(extra="", body="", files=None, links=None):
+            text = ("---\nname: my-skill\ndescription: Do the "
+                    "thing properly and verify it. Use when the "
+                    "user asks for the thing, before reporting "
+                    "it done.\n" + extra + "---\n\n# Thing\n\n"
+                    "```bash\necho done\n```\n" + body)
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = make_skill(tmp, text=text)
+                for rel, content in (files or {}).items():
+                    path = folder / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+                for rel, target in (links or {}).items():
+                    path = folder / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        path.symlink_to(target)
+                    except (OSError, NotImplementedError):
+                        return []
+                return triggerkiln.lint_skill(folder)
+
+        # Frontmatter nested containers are not scalars/maps.
+        for extra in ("effort: {level: high}\n",
+                      "effort:\n  level: high\n",
+                      "metadata:\n  - name: x\n",
+                      "metadata:\n  owner:\n    name: a\n"
+                      "    name: b\n",
+                      'metadata: "x: y"\n',
+                      "allowed-tools:\n  Bash: run\n"):
+            self.assertTrue(lint(extra=extra), extra)
+        self.assertEqual(lint(extra="effort: high\n"
+                              "metadata:\n  author: nowpa\n"), [])
+        # allowed-tools/hooks variables and escapes; disallowed
+        # and creation destinations stay clean.
+        self.assertIn("missing-referenced-file", checks(lint(
+            extra="allowed-tools: Bash(python3 "
+                  "$CLAUDE_SKILL_DIR/scripts/gone.py)\n")))
+        self.assertIn("missing-referenced-file", checks(lint(
+            extra="hooks:\n  PreToolUse:\n    - matcher: Bash\n"
+                  "      hooks:\n        - type: command\n"
+                  "          command: python3 "
+                  "${CLAUDE_SKILL_DIR}/scripts/gone.py\n")))
+        self.assertEqual(lint(
+            extra="allowed-tools: Bash(tool --output "
+                  "references/out.md)\n"
+                  "disallowed-tools: Bash(python3 "
+                  "scripts/gone.py)\n"), [])
+        self.assertIn("link-escapes-skill", checks(lint(
+            extra="allowed-tools: Bash(python3 scripts/esc.py)\n",
+            links={"scripts/esc.py": "/etc/hosts"})))
+        # Guide scanning: HTML, undefined refs, fence TODOs.
+        guide = {"references/guide.md":
+                 '<img src="gone.png">\n[x][undef]\n'
+                 "```bash\n# TODO: fill\n```\n"}
+        found = lint(body="[g](references/guide.md)\n",
+                     files=guide)
+        self.assertIn("dead-link", checks(found))
+        self.assertIn("undefined-reference", checks(found))
+        self.assertIn("placeholder-left", checks(found))
+        self.assertTrue(any(f.file == "references/guide.md"
+                            for f in found))
+        self.assertEqual(lint(
+            body="[g](references/guide.md)\n",
+            files={"references/guide.md": "All good.\n"}), [])
+        # Windows paths, space paths, creation destinations.
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```powershell\n.\\scripts\\gone.ps1\n```\n")))
+        self.assertEqual(lint(
+            body='```bash\npython3 "./scripts/my tool.py"\n```\n',
+            files={"scripts/my tool.py": "x = 1\n"}), [])
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\npython3 scripts/my\\ tool.py\n```\n")))
+        for body in ("```bash\ntar -czf references/b.tgz in\n```\n",
+                     "```bash\nzip -r references/b.zip in\n```\n",
+                     "```bash\nffmpeg -i in.mp4 assets/o.mp4\n```\n",
+                     "```bash\ntool --outdir references/out in\n```\n",
+                     "```bash\ntouch scripts/gen.py && "
+                     "python3 scripts/gen.py\n```\n",
+                     "```bash\ncat > scripts/gen.py <<'EOF'\n"
+                     "print(1)\nEOF\npython3 scripts/gen.py\n```\n"):
+            self.assertEqual(lint(body=body), [], body)
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\ncp -t scripts/ references/gone.md\n```\n")))
+        # Guards: negation and else branches run unconditionally;
+        # Test-Path and fish guards protect.
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\n[ ! -f scripts/gone.py ] && "
+                 "python3 scripts/gone.py\n```\n")))
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\nif [ -f scripts/opt.py ]; then\n"
+                 "echo ok\nelse\npython3 scripts/opt.py\nfi\n```\n")))
+        self.assertEqual(lint(
+            body="```powershell\nif (Test-Path scripts/opt.ps1) "
+                 "{ .\\scripts\\opt.ps1 }\n```\n"), [])
+        self.assertEqual(lint(
+            body="```fish\ntest -f scripts/opt.py; and "
+                 "python3 scripts/opt.py\n```\n"), [])
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\necho python3 scripts/gone.py | sh\n```\n")))
+        # Script-internal literals: print/write/guard forms clean,
+        # real references flagged.
+        for source in ("console.log('references/gone.md')\n",
+                       "from pathlib import Path\n"
+                       "Path('references/gone.md').exists()\n",
+                       "import re\nPAT = re.compile("
+                       "r'references/gone.md')\n",
+                       "BLOCKED = {'references/gone.md'}\n"):
+            suffix = ".js" if "console" in source else ".py"
+            self.assertEqual(lint(
+                body=f"Run `scripts/a{suffix}`\n",
+                files={f"scripts/a{suffix}": source}), [], source)
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="Run `scripts/a.py`\n",
+            files={"scripts/a.py":
+                   "from scripts import gone_helper\n"})))
+        # Footnote bare domain clean, quoted path flagged;
+        # TODO topic forms clean; legacy ignore marker works.
+        self.assertEqual(lint(
+            body="Text[^1]\n\n[^1]: example.com/guide\n"), [])
+        self.assertIn("dead-link", checks(lint(
+            body='Text[^1]\n\n[^1]: "references/gone.md"\n')))
+        self.assertEqual(lint(body="TODO: handling\n"), [])
+        self.assertEqual(lint(
+            body="[g](references/gone.md) "
+                 "<!-- skillkiln:ignore -->\n"), [])
+        # Top-level version/author/homepage warn (move to
+        # metadata); JSON schema carries version and file.
+        for extra in ("version: 1.0.0\n", "author: someone\n",
+                      "homepage: https://example.com\n"):
+            self.assertIn("unknown-frontmatter-key",
+                          checks(lint(extra=extra)), extra)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp)
+            result = self.run_cli("lint", str(folder),
+                                  "--format", "json")
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["schema_version"], 1)
+            result = self.run_cli("test", str(Path(tmp) / "nope"),
+                                  "--format", "json")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stdout)["checked"],
+                             0)
+
+    def test_fuzz_frontmatter_never_crashes(self):
+        # Property: arbitrary bytes/text in frontmatter and body
+        # produce findings or a clean result, never a traceback
+        # (exit-code contract).
+        import random
+        rng = random.Random(20261225)
+        alphabet = "abcXYZ019 -_:#[]{}'\"*!|>@`\n\t"
+        for _ in range(60):
+            junk = "".join(rng.choice(alphabet)
+                           for _ in range(rng.randrange(0, 300)))
+            text = ("---\nname: my-skill\ndescription: Use when "
+                    "asked for the thing properly today.\n"
+                    + junk + "\n---\n\n" + junk
+                    + "\n```bash\necho done\n```\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                findings = triggerkiln.lint_skill(
+                    make_skill(tmp, text=text))
+                self.assertIsInstance(findings, list)
 
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"

@@ -1,7 +1,5 @@
 # Changelog
 
-## Unreleased
-
 ## 0.2.6 — unreleased
 
 - Command fences: heredoc bodies are content, not commands;
@@ -61,7 +59,32 @@
   verification steps, and an honest competitor table
   (vercel-labs/skills scaffold/config, skill-creator
   evals/benchmarks, openai/skills quick_validate). CI adds macOS.
-- Tests: 93.
+- Audit round 7 (A/B/C static audits of the candidate):
+  nested frontmatter containers (`effort: {level: high}`,
+  `metadata` list-of-maps, deep duplicate keys/aliases/merge
+  keys, quoted `metadata`/`hooks` scalars) no longer lint
+  clean; `allowed-tools`/`hooks` reuse the body command
+  scanner (skill-dir variables, quoted space paths, creation
+  destinations, symlink escapes as errors) while
+  `disallowed-tools` is not existence-checked; referenced
+  guides get HTML/reference/fence/placeholder scanning with
+  `file` attribution in JSON (`schema_version: 1` added);
+  Windows `.\scripts\…` paths, escaped-space paths, and
+  variable forms (`$DIR\…`, `${DIR:-scripts}/…`, `%F%`) are
+  checked; creation destinations (tar/zip/ffmpeg/`--outdir`/
+  `dd of=`/cp -t/…) and files created earlier in the fence
+  (`touch`/heredoc/cp/curl) are not missing references, while
+  guard negation, `else` branches, and `echo … | sh` run
+  unconditionally; script-internal print/write/guard/regex/
+  blacklist literals stay clean and `from scripts import x`,
+  `os.path.join`, and `Path(__file__).parent` references are
+  checked; footnote bare domains stay clean; TODO topic forms
+  are consistent; legacy `skillkiln:ignore` works again;
+  top-level `version`/`author`/`homepage` warn (move under
+  `metadata:`); oversized SKILL.md/guide/compile inputs are
+  capped instead of read whole; referenced JSON rejects
+  NaN/Infinity/BOM and deep nesting without crashing.
+- Tests: 94.
 
 ## 0.2.5 — 2026-12-25
 

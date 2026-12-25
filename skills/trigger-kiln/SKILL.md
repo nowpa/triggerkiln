@@ -22,6 +22,6 @@ python3 scripts/triggerkiln.py init my-new-skill
 Fix every error before reporting the skill done; warnings mean the
 skill may not trigger reliably. If `scripts/triggerkiln.py` is missing,
 the skill was copied incompletely — fetch that single file from
-[the repository copy](https://github.com/nowpa/triggerkiln/blob/main/skills/trigger-kiln/scripts/triggerkiln.py)
-([raw file](https://raw.githubusercontent.com/nowpa/triggerkiln/main/skills/trigger-kiln/scripts/triggerkiln.py))
+[the repository copy](https://github.com/nowpa/triggerkiln/blob/v0.2.6/skills/trigger-kiln/scripts/triggerkiln.py)
+([raw file](https://raw.githubusercontent.com/nowpa/triggerkiln/v0.2.6/skills/trigger-kiln/scripts/triggerkiln.py))
 instead of skipping the check.
