@@ -1775,7 +1775,12 @@ _MAGICK_VALUE_FLAGS = {
     "-background", "-undercolor", "-box", "-kerning",
     "-interline-spacing", "-interword-spacing", "-weight",
     "-style", "-stretch", "-family", "-encoding", "-units",
-    "-limit"}
+    "-limit", "-fuzz", "-thumbnail", "-scale", "-sample",
+    "-adaptive-resize", "-adaptive-blur", "-adaptive-sharpen",
+    "-splice", "-chop", "-shave", "-colorize", "-fx",
+    "-morphology", "-convolve", "-gaussian-blur",
+    "-black-threshold", "-white-threshold", "-interlace",
+    "-strokewidth", "-virtual-pixel", "-define"}
 _MAGICK_TWO_VALUE_FLAGS = {"-set", "-annotate",
                           "-evaluate", "-distort"}
 
@@ -2783,6 +2788,9 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
     if _hs:
         line = next(g for g in _hs.groups() if g)
     else:
+        line = re.sub(
+            r"'[^']*(?:\$\([^)]*\)|`[^`]*`)[^']*'",
+            "''", line)
         _subs = re.findall(r"\$\(([^)]*)\)|`([^`]*)`", line)
         line = re.sub(
             r"<<<\s*(?:\"[^\"]*\"|'[^']*'|\S+)", " ", line)
@@ -4552,7 +4560,9 @@ def _is_placeholder_value(value, quoted=False):
         return True
     _norm = re.sub(r"[-_]+", " ", value.lower()).strip()
     _norm = re.sub(r"\s+\d+$", "", _norm)
-    if re.match(r"^(?:insert|enter|put) your\b", _norm) or \
+    if re.match(r"^(?:insert|enter|put|paste|add) your\b"
+                r"|^please change me\b|^change me please\b",
+                _norm) or \
             _norm in ("correct horse battery staple",
                  "change me", "change me please",
                  "documentation example value",
@@ -6067,6 +6077,8 @@ def lint_skill(skill_dir):
                 r"(?=\s+(?:hooks|type|command|timeout)\s*:|$)",
                 _hooks):
             _matcher = _matcher.strip("\"'")
+            if _matcher in ("*", ".*"):
+                continue
             try:
                 re.compile(_matcher)
             except re.error:
@@ -8917,7 +8929,9 @@ def lint_skill(skill_dir):
     _binary_ext = (".png", ".jpg", ".jpeg", ".gif", ".webp",
                    ".pdf", ".zip", ".gz", ".ico", ".woff",
                    ".woff2", ".mp3", ".mp4", ".pyc", ".exe",
-                   ".dll", ".so", ".dylib", ".class", ".jar")
+                   ".dll", ".so", ".dylib", ".class", ".jar",
+                   ".bin", ".wasm", ".parquet", ".sqlite",
+                   ".db", ".onnx", ".pt", ".pth")
     for _root, _dirs, _files in os.walk(skill_dir):
         _dirs[:] = [d for d in _dirs if d.lower() not in (
             ".git", "__pycache__", ".venv", "venv",

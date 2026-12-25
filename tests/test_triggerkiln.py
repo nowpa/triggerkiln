@@ -2679,6 +2679,16 @@ class CliTests(unittest.TestCase):
                "domain:localhost.evil.com)\n"), [])
         self.assertIn("missing-referenced-file", checks(lint(
             body=fence("cd templates && cat gone.md"))))
+        # Round-17: single-quoted substitution is literal,
+        # placeholder variants and matcher "*" stay clean.
+        self.assertEqual(lint(body=fence(
+            "echo '$(python3 scripts/gone.py)'")), [])
+        self.assertIn("missing-referenced-file", checks(lint(
+            body=fence('echo "$(python3 scripts/gone.py)"'))))
+        for value in ("paste-your-api-key-here",
+                      "add-your-key", "please-change-me"):
+            self.assertEqual(lint(files={
+                "c.txt": f"api_key: {value}\n"}), [], value)
 
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
