@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Repository infrastructure: code of conduct and support guide;
+  CI now runs once per pull request instead of duplicating push and
+  pull-request runs, with job timeouts and checkout credentials not
+  persisted; Dependabot groups minor/patch action updates.
+
 ## 0.2.3 — 2026-12-25
 
 - Dead anchors warn: a `#fragment` matching no heading (or explicit
