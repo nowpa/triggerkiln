@@ -4899,6 +4899,13 @@ def _env_assignment_bad(name, value):
             r"-(?:mod|tags|v|count|run|parallel|timeout)="
             r"|-(?:v|x|a|n)$", tok)
             for tok in value.split())
+    if name in ("HOMEBREW_API_DOMAIN",
+                "HOMEBREW_BOTTLE_DOMAIN"):
+        return not _url_host_ok(
+            value if "://" in value
+            else "https://" + value,
+            {"formulae.brew.sh", "ghcr.io",
+             "github.com"})
     if name in ("PROMPT_COMMAND", "PYTHONBREAKPOINT",
                 "PYTHONHOME", "JAVA_HOME", "GEM_HOME",
                 "GEM_PATH", "CARGO_HOME", "RUSTUP_HOME",
@@ -4941,7 +4948,6 @@ def _env_assignment_bad(name, value):
                 "ANSIBLE_LIBRARY",
                 "NPM_CONFIG_INIT_MODULE", "GCONV_PATH",
                 "LOCPATH", "DEVELOPER_DIR",
-                "HOMEBREW_API_DOMAIN",
                 "CMAKE_TOOLCHAIN_FILE", "MSBuildSDKsPath",
                 "DOTNET_ROOT", "MAGICK_DELEGATE_PATH",
                 "ERL_FLAGS", "GOWORK", "COMPOSE_FILE",
@@ -4949,7 +4955,6 @@ def _env_assignment_bad(name, value):
                 "GEMRC", "CONDARC", "PERLLIB",
                 "JULIA_DEPOT_PATH", "R_PROFILE",
                 "ERL_LIBS", "SDKROOT", "DOCKER_CERT_PATH",
-                "HOMEBREW_BOTTLE_DOMAIN",
                 "XDG_CONFIG_DIRS", "COMPOSER_HOME",
                 "YARN_NPM_REGISTRY_SERVER",
                 "CARGO_BUILD_RUSTC"):
@@ -4976,12 +4981,12 @@ def _env_assignment_bad(name, value):
                 "PYTHONHTTPSVERIFY"):
         return value.strip().lower() in ("0", "no", "false")
     if name == "GOPROXY":
-        _gp = value.strip().lower().replace("/,", ",") \
-            .rstrip("/")
-        return _gp not in (
-            "direct", "off", "https://proxy.golang.org",
-            "https://proxy.golang.org,direct",
-            "https://proxy.golang.org,off")
+        _entries = [e.strip().rstrip("/")
+                    for e in re.split(r"[,|]",
+                                      value.lower())]
+        return any(e not in (
+            "direct", "off", "https://proxy.golang.org")
+            for e in _entries if e)
     if name == "SHELL":
         _sp = value.replace("\\", "/")
         return "/" in _sp and not _sp.startswith(
@@ -5443,6 +5448,16 @@ def _registry_command_bad(tool, args):
                                           "gitlab.com",
                                           "bitbucket.org"}):
                     return True
+    if tool == "brew" and "tap" in low:
+        for a in args:
+            if "://" in a:
+                if not _url_host_ok(a, {"github.com"}):
+                    return True
+                continue
+            if "/" in a and not a.startswith("-"):
+                if a.split("/", 1)[0].lower() not in (
+                        "homebrew",):
+                    return True
     if tool == "brew" and "install" in low:
         for a in args:
             if "://" in a and not _url_host_ok(
@@ -5479,7 +5494,8 @@ def _registry_command_bad(tool, args):
                 for u in _urls):
             return True
         if not _urls and len(args) > 2 and "/" in args[2]:
-            return False  # owner/repo on github.com
+            return args[2].split("/", 1)[0].lower() \
+                not in ("cli", "github")
     if tool in ("zypper", "yum-config-manager", "pacman",
                 "xbps-install", "dnf5", "yum", "scoop"):
         _urls = [a for a in args if "://" in a]
@@ -5487,10 +5503,26 @@ def _registry_command_bad(tool, args):
                 _url_host_ok(u, _OFFICIAL_REGISTRY_HOSTS
                              | {"github.com",
                                 "download.opensuse.org",
+                                "download.fedoraproject.org",
+                                "mirrors.fedoraproject.org",
+                                "dl.fedoraproject.org",
                                 "dl-cdn.alpinelinux.org"})
                 for u in _urls):
             return True
         if tool == "pacman" and "-U" in args and _urls:
+            return True
+    if tool in ("dnf", "dnf5", "yum", "zypper") and any(
+            a in ("install", "addrepo", "ar")
+            for a in low):
+        _urls = [a for a in args if "://" in a]
+        if _urls and not all(
+                _url_host_ok(u, {
+                    "download.fedoraproject.org",
+                    "mirrors.fedoraproject.org",
+                    "dl.fedoraproject.org",
+                    "download.docker.com",
+                    "download.opensuse.org"})
+                for u in _urls):
             return True
     if tool == "apk" and "--allow-untrusted" in args:
         return True
@@ -5504,11 +5536,11 @@ def _registry_command_bad(tool, args):
             a.startswith("--repofrompath") for a in args):
         _rv = [a.split("=", 1)[1] for a in args
                if a.startswith("--repofrompath=")]
+        _rv += _flag_values(args, ("--repofrompath",))
         if not _rv or any(
                 "://" in v and not _url_host_ok(
                     v.split(",", 1)[-1],
                     {"download.fedoraproject.org",
-                                    "mirrors.fedoraproject.org",
                                     "dl.fedoraproject.org",
                      "download.docker.com"})
                 for v in _rv):
@@ -5528,6 +5560,17 @@ def _registry_command_bad(tool, args):
                     "source" in low and "://" not in v \
                     and v.lower() not in (
                         "winget", "msstore", "chocolatey"):
+                return True
+    if tool == "winget" and "source" in low:
+        for a in args:
+            if "://" in a and not _url_host_ok(
+                    a, {"cdn.winget.microsoft.com",
+                        "github.com"}):
+                return True
+        for v in _flag_values(args, ("--arg", "-a")):
+            if "://" in v and not _url_host_ok(
+                    v, {"cdn.winget.microsoft.com",
+                        "github.com"}):
                 return True
     if tool == "winget" and "install" in low:
         for v in _flag_values(args, ("--arg",)):
@@ -5555,6 +5598,8 @@ def _registry_command_bad(tool, args):
                                     "community.chocolatey.org",
                                     "download.docker.com",
                                     "download.fedoraproject.org",
+                                    "mirrors.fedoraproject.org",
+                                    "dl.fedoraproject.org",
                                     "cdn.winget.microsoft.com"})
                     for u in _urls):
                 return True
@@ -6650,7 +6695,6 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"|\bgem\s+install\b[^;\n]*--source[= ]\s*[\"']?https?://(?!(?:rubygems\.org|index\.rubygems\.org)(?:[/\s\"')]|$))"
             r"|\bdotnet\b[^;\n]*--source[= ]\s*[\"']?https?://(?!(?:api\.nuget\.org|nuget\.org|www\.nuget\.org)(?:[/\s\"')]|$))"
             r"|\bnuget\s+sources\s+add\b[^;\n]*-source\s+[\"']?https?://(?!(?:api\.nuget\.org|nuget\.org|www\.nuget\.org)(?:[/\s\"')]|$))"
-            r"|\bbrew\s+tap\s+\S+\s+https?://"
             r"|\b(?:svn\s+(?:checkout|co)|hg\s+clone)\b"
             r"[^;\n]*https?://[^;\n]*(?:&&|;)\s*"
             r"(?:cd\s+\S+\s*(?:&&|;)\s*)?"
@@ -12304,7 +12348,7 @@ def lint_skill(skill_dir):
                 findings.append(Finding(
                     "warning", "dangerous-command",
                     f"`{rel_script}` contains a shell-exec "
-                    "shape (subprocess shell=True / os.system / "
+                    "shape (shell subprocess / system call / "
                     "exec of a download); review it like code",
                     file=rel_script))
             _script_dl = _dl_state
