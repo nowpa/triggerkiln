@@ -4979,7 +4979,7 @@ def _env_assignment_bad(name, value):
                 "ANSIBLE_LIBRARY",
                 "NPM_CONFIG_INIT_MODULE", "GCONV_PATH",
                 "LOCPATH", "DEVELOPER_DIR",
-                "CMAKE_TOOLCHAIN_FILE", "MSBuildSDKsPath",
+                "CMAKE_TOOLCHAIN_FILE", "MSBUILDSDKSPATH",
                 "DOTNET_ROOT", "MAGICK_DELEGATE_PATH",
                 "ERL_FLAGS", "GOWORK", "COMPOSE_FILE",
                 "NODE_COMPILE_CACHE", "PERL5SHELL",
@@ -4999,7 +4999,17 @@ def _env_assignment_bad(name, value):
                 "PATHEXT", "PSMODULEPATH",
                 "ELECTRON_RUN_AS_NODE", "GNUMAKEFLAGS",
                 "MAVEN_ARGS", "PIP_PROXY", "COREPACK_HOME",
-                "GOINSECURE", "TF_CLI_ARGS"):
+                "GOINSECURE", "TF_CLI_ARGS",
+                "NPM_CONFIG_PROXY",
+                "NPM_CONFIG_HTTPS_PROXY",
+                "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY",
+                "COREPACK_NPM_REGISTRY",
+                "DOTNET_NUGET_SIGNATURE_VERIFICATION",
+                "COMPOSER_DISABLE_TLS",
+                "CONDA_CHANNEL_ALIAS",
+                "CARGO_SOURCE_VENDORED_SOURCES_DIRECTORY",
+                "HOMEBREW_NO_VERIFY_ATTESTATIONS",
+                "APT_CONFIG"):
         return bool(value)
     if name.endswith(("_OPTS", "_OPTIONS")):
         return bool(value)
@@ -5739,8 +5749,14 @@ def _registry_command_bad(tool, args):
         return True
     if any(a in ("--nogpgcheck", "--no-gpg-checks",
                  "--allow-unsigned", "--skip-signature",
-                 "--ignore-signature")
+                 "--ignore-signature",
+                 "--allow-unsigned-rpm",
+                 "--gpg-auto-import-keys",
+                 "--ignore-checksums",
+                 "--ignore-security-hash",
+                 "--allow-insecure-repositories")
            or a.startswith("--gpgcheck=0")
+           or "gpgcheck=0" in a
            for a in args):
         return True
     if tool in ("curl", "wget"):
@@ -6019,7 +6035,9 @@ def _grant_whats(raw):
             if re.search(
                     r"--(?:receive-pack|receive-p|upload-pack|"
                     r"upload-p|upl|open-files|templ|exec-p|"
-                    r"config-e|textc)|--tree-filter|"
+                    r"config-e|textc|confi|con|exe|remo|"
+                    r"tree-filt|msg-filt|separate-git-di|"
+                    r"bundle-ur)|--tree-filter|"
                     r"\bbisect\s+run\b|ext::|"
                     r"--template(?:=|\s)|"
                     r"clone\b[^;\n]*--config(?:=|\s)",
