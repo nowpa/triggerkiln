@@ -9,7 +9,7 @@ to load your skill from its `name` and `description` alone, then
 follows whatever files the body points at. TriggerKiln scaffolds new
 skills and lints existing ones for the quiet breakage in between:
 invalid names, trigger descriptions too vague to fire, dead links,
-referenced scripts that were never copied, leftover TODOs.
+referenced scripts that were never copied, leftover TODOs, secret shapes, dangerous download-and-execute commands, and bundled auto-execution config.
 
 Zero dependencies — Python 3.9+ standard library only (CI tests
 3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS — the macOS
@@ -396,7 +396,7 @@ trigger, and do its links still work?" — they compose, not compete.
 | | TriggerKiln | [skills-ref](https://github.com/agentskills/agentskills/tree/main/skills-ref) (official) | [anthropics/skills](https://github.com/anthropics/skills/tree/main/skills/skill-creator) skill-creator | [vercel-labs/skills](https://github.com/vercel-labs/skills) CLI |
 |---|---|---|---|---|
 | Job | Scaffold + lint + script compile check | Spec validation (self-described demonstration, not production) | Scaffold + validate + package + evals/benchmarks + description optimization | Install/distribute + scaffold template + config validation |
-| Scaffold | Yes (`init`, lint-clean skeleton) | No | Yes | Yes (`npx skills init`, template only) |
+| Scaffold | Yes (`init`, 0-error skeleton, 6 TODO warnings) | No | Yes | Yes (`npx skills init`, template only) |
 | Dead links / missing files / placeholders / trigger heuristics | Yes | No (validator checks frontmatter + name/folder) | No (its `quick_validate.py` checks frontmatter only; trigger quality is measured by running evals, not statically) | No (`npx skills config` validates its own YAML config, not a skill) |
 | Packaging / installing | No | No | Yes (`.skill` zip) | Yes (`npx skills add`) |
 | Runtime | Python 3.9+, zero deps, single file, offline | Python 3.11+, install required (click, StrictYAML) | Python + PyYAML | Node.js ≥22.20 (`npx` fetch needs network) |
@@ -418,7 +418,7 @@ than skills alone),
 283★ (spec validation plus link/reference checks),
 [thedaviddias/skill-check](https://github.com/thedaviddias/skill-check)
 196★, [alint-dev/alint](https://github.com/alint-dev/alint)
-174★, [hermes-labs-ai/lintlang](https://github.com/hermes-labs-ai/lintlang)
+175★, [hermes-labs-ai/lintlang](https://github.com/hermes-labs-ai/lintlang)
 159★, [skillland-io/skills](https://github.com/skillland-io/skills)
 158★, [stbenjam/skillsaw](https://github.com/stbenjam/skillsaw)
 80★,
@@ -467,5 +467,6 @@ changes: [CHANGELOG.md](CHANGELOG.md);
 reporting channel is SECURITY.md). Label definitions live in
 `.github/labels.yml` (sync to the remote is a maintainer step);
 OpenSSF Scorecard runs from `.github/workflows/scorecard.yml`
-on pushes to `main` — no score is claimed until its first
-published run.
+on pushes to `main`, on a weekly schedule, and on
+branch-protection-rule changes — no score is claimed until
+its first published run.

@@ -1832,6 +1832,7 @@ def _creation_stripped(segment, toks):
         flags = ("-o", "--output") if cmd == "curl" else (
             "-O", "--output-document")
         toks = [("-o" if re.fullmatch(r"-[a-zA-Z]*o", t)
+                 else "-O" if re.fullmatch(r"-[a-zA-Z]*O", t)
                  else t) for t in toks]
         for i, tok in enumerate(toks):
             dest = None
@@ -1861,7 +1862,8 @@ def _creation_stripped(segment, toks):
             cmd == "magick" and not (
                 len(toks) > 1 and toks[1] in (
                     "identify", "compare", "display",
-                    "animate", "montage", "stream"))):
+                    "animate", "montage", "stream",
+                    "mogrify"))):
         # Archive/media/copy destinations are created:
         # `tar -czf references/b.tgz in`, `zip references/b.zip
         # in`, `ffmpeg -i in assets/out.mp4`, `convert in
@@ -2381,6 +2383,62 @@ def _bare_file_refs(toks, cwd):
                 if cwd is None and "/" not in args[i + 1]:
                     continue  # bare input is the user's file
                 add(args[i + 1].strip("\"'"))
+    elif cmd in ("magick", "convert") and args and not (
+            len(args) > 1 and args[0] in (
+                "identify", "mogrify", "montage",
+                "compare", "convert")):
+        _magick_value = {
+            "-format", "-geometry", "-tile", "-background",
+            "-metric", "-path", "-label", "-font",
+            "-pointsize", "-resize", "-quality", "-define",
+            "-set", "-gravity", "-bordercolor", "-fill",
+            "-stroke", "-density", "-depth", "-annotate",
+            "-draw", "-caption", "-comment", "-page",
+            "-sampling-factor", "-size", "-threshold",
+            "-blur", "-sharpen", "-rotate", "-crop",
+            "-extent", "-level", "-gamma", "-modulate"}
+        _pos, _skip = [], False
+        for a in args:
+            if _skip:
+                _skip = False
+                continue
+            if a in _magick_value:
+                _skip = True
+                continue
+            if a.startswith("-"):
+                continue
+            _pos.append(a)
+        # Last positional is the output; earlier ones read.
+        for a in (_pos[:-1] if len(_pos) > 1 else _pos):
+            add(a.strip("\"'"))
+    elif cmd == "magick" and len(args) > 1 and args[0] in (
+            "identify", "mogrify", "montage", "compare",
+            "convert"):
+        # Option values are not inputs (`-geometry +5+5`,
+        # `-format %w`, `-path outdir`); montage/compare's
+        # last positional is the output image.
+        _magick_value = {
+            "-format", "-geometry", "-tile", "-background",
+            "-metric", "-path", "-label", "-font",
+            "-pointsize", "-resize", "-quality", "-define",
+            "-set", "-gravity", "-bordercolor", "-fill",
+            "-stroke", "-density", "-depth", "-sampling-factor"}
+        _inputs, _skip = [], False
+        for a in args[1:]:
+            if _skip:
+                _skip = False
+                continue
+            if a in _magick_value:
+                _skip = True
+                continue
+            if a.startswith("-"):
+                continue
+            _inputs.append(a)
+        if args[0] in ("montage", "compare", "convert") \
+                and len(_inputs) > 1:
+            _inputs = _inputs[:-1]  # last is output
+        for a in _inputs:
+            add(a.strip("\"'"))
     elif cmd in ("diff", "cmp", "md5sum", "sha1sum", "sha256sum",
                  "unzip", "sqlite3"):
         for arg in args:
@@ -2395,6 +2453,50 @@ def _bare_file_refs(toks, cwd):
     elif re.search(r"\.(bat|cmd|ps1|sh)$", cmd, re.I):
         add(cmd)  # gone.bat run by bare name from a bundled cwd
     return refs
+
+
+_CLONE_VALUE_FLAGS = {
+    "-b", "--branch", "--depth", "-o", "--origin", "-c",
+    "--config", "--template", "--separate-git-dir",
+    "--reference", "--reference-if-able", "-j", "--jobs",
+    "--filter", "--server-option", "--bundle-uri",
+    "--revision", "-u", "--upload-pack", "--depth"}
+_GH_CLONE_VALUE_FLAGS = {
+    "-p", "--upstream-remote-name"}
+
+
+def _clone_dest(args, gh=False):
+    """Destination dir of `git clone [flags] <repo> [<dir>]`
+    (or `gh repo clone <repo> [<dir>] [-- git-flags]`).
+    Flag values are not positionals: `--depth 1 <url>` clones
+    into the repo basename, not into the URL."""
+    if gh and "--" in args:
+        args = args[:args.index("--")]
+    value_flags = _GH_CLONE_VALUE_FLAGS if gh \
+        else _CLONE_VALUE_FLAGS
+    pos, i = [], 0
+    while i < len(args):
+        tok = args[i].strip("\"'")
+        if tok == "--" and not gh:
+            pos += [t.strip("\"'") for t in args[i + 1:]]
+            break
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+    if not pos:
+        return None
+    if len(pos) >= 2:
+        return pos[1]
+    dest = pos[0].rstrip("/").rsplit("/", 1)[-1]
+    dest = dest.rsplit(":", 1)[-1]
+    if dest.endswith(".git"):
+        dest = dest[:-4]
+    return dest or None
 
 
 def _module_ref(toks, cwd):
@@ -2574,8 +2676,10 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
     # Herestring literal is stdin text, not a file:
     # `cat <<< references/gone.txt` reads no such file.
     _hs = re.search(
-        r"^\s*(?:sudo\s+)?(?:/\S*/)?"
-        r"(?:sh|bash|zsh|dash|fish)\b[^\n]*<<<\s*"
+        r"^\s*(?:sudo\s+(?:-\w+\s+)*|env\s+"
+        r"(?:-\w+\s+|[A-Za-z_]\w*=\S+\s+)*|command\s+)?"
+        r"(?:/\S*/)?(?:sh|bash|zsh|dash|fish)\b"
+        r"(?![^\n]*\s-c\b)[^\n]*<<<\s*"
         r"(?:\"([^\"]*)\"|'([^']*)'|(\S+))", line)
     if _hs:
         line = next(g for g in _hs.groups() if g)
@@ -2588,7 +2692,12 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 a or b for a, b in _subs)
     # `scripts/a.py|scripts/b.py` is an alternation template, not
     # a pipe between two commands.
-    if absolute:
+    if absolute and re.fullmatch(
+            r"\s*(?:\./)?(?:scripts|references|assets|tools"
+            r"|hooks|docs|templates|bin|data)/[^\s|]+"
+            r"(?:\|(?:\./)?(?:scripts|references|assets"
+            r"|tools|hooks|docs|templates|bin|data)"
+            r"/[^\s|]+)+\s*", line):
         line = re.sub(
             r"(?:\./)?(?:scripts|references|assets|tools|hooks|docs|templates|bin|data)/[^\s'\"`|]+"
             r"\|(?:\./)?(?:scripts|references|assets|tools|hooks|docs|templates|bin|data)/[^\s'\"`|]+",
@@ -2847,6 +2956,20 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                     resolved = name.removeprefix("./")
                 if resolved:
                     found_guards.add(resolved)
+            _brace = re.search(r"\{([^{}]*)\}", segment)
+            if _brace and re.search(
+                    r"Test-Path|\[\s*!?\s*-[fex]\s", segment):
+                refs += _command_refs(
+                    _brace.group(1), absolute=absolute,
+                    cwd=cwd, direct_out=direct_out,
+                    state={"stack": state["stack"],
+                           "carry": found_guards,
+                           "heredoc": [], "vars": variables,
+                           "created": created,
+                           "written": written,
+                           "depth": state.get("depth", 0) + 1})
+                chain |= found_guards
+                continue
             chain |= found_guards
             if op_after == "||" and idx + 1 < len(segments) \
                     and re.match(r"\s*(?:exit|return)\b",
@@ -2953,7 +3076,8 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                         written[made] = content
             if piped_to_shell:
                 refs += _command_refs(
-                    content, absolute=absolute, cwd=cwd,
+                    re.sub(r"\\[ntr\\]", " ", content),
+                    absolute=absolute, cwd=cwd,
                     direct_out=direct_out,
                     state={"stack": state["stack"],
                            "carry": guards, "heredoc": [],
@@ -3019,11 +3143,11 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
             skip_next = 0
             _cmd0 = toks[0].lower()
             _one = {
-                "grep": {"-m", "-A", "-B", "-C", "-d", "-D",
+                "grep": {"-m", "-A", "-B", "-C", "-d", "-D", "--max-count",
                          "--exclude", "--include", "--label"},
                 "egrep": {"-m", "-A", "-B", "-C", "-d", "-D"},
                 "fgrep": {"-m", "-A", "-B", "-C", "-d", "-D"},
-                "rg": {"-m", "-A", "-B", "-C", "-t", "-T",
+                "rg": {"-m", "-A", "-B", "-C", "-t", "-T", "--max-count",
                        "-g", "-E", "-j", "--type", "--glob",
                        "--max-depth", "--sort", "--pre"},
                 "ripgrep": {"-m", "-A", "-B", "-C", "-t",
@@ -3307,6 +3431,10 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
         # taken before registration.
         created_before = dict(created)
         dirs_before = set(state.get("created_dirs", set()))
+        extracted_before = state.get("extracted", False)
+        if toks and toks[0] in ("tar", "unzip", "7z",
+                                "bsdtar", "unrar"):
+            state["extracted"] = True
         made_paths = []
         for m in re.finditer(
                 r"(?:>>?\s*|\btouch\s+|\bmkdir\s+(?:-p\s+)?"
@@ -3403,6 +3531,22 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 r"|hooks|docs)(?:/[^\s\"';|&]+)?)",
                 segment):
             made_dirs.append(m.group(1))
+        _cdest = None
+        if toks[:2] == ["git", "clone"]:
+            _cdest = _clone_dest(toks[2:])
+        elif toks[:3] == ["gh", "repo", "clone"]:
+            _cdest = _clone_dest(toks[3:], gh=True)
+        if _cdest:
+            _cdest = _cdest.strip("\"'").removeprefix("./")
+            if _cdest and not _cdest.startswith(
+                    ("/", "~", "$", "%")) and ".." not in \
+                    _cdest.split("/"):
+                if cwd and cwd != _OTHER_CWD and not re.match(
+                        r"^(?:scripts|references|assets|tools"
+                        r"|hooks|docs|templates|bin|data)/",
+                        _cdest):
+                    _cdest = _resolve_relative(cwd, _cdest)
+                made_dirs.append(_cdest)
         if cwd != _OTHER_CWD:
             for dest in made_paths + dest_candidates:
                 dest = dest.replace("\x01", "")
@@ -3426,10 +3570,10 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                     elif cwd:
                         key = _resolve_relative(
                             cwd, variant.removeprefix("./"))
-                    elif "/" in variant or "." in variant:
-                        key = variant.removeprefix("./")
                     else:
-                        continue
+                        # Extensionless creation (`curl -o x`
+                        # then `./x`) is still created.
+                        key = variant.removeprefix("./")
                     if not key:
                         continue
                     made = _normalize_ref(key) or key
@@ -3449,7 +3593,12 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 "mv",) or toks[0].lower() == "move-item" \
                 else plain
             for tok in gone:
-                made = _normalize_ref(tok)
+                tok = tok.rstrip("/")
+                if tok.endswith("/."):
+                    tok = tok[:-2]
+                made = _normalize_ref(tok) or tok
+                if cwd and made.startswith("../"):
+                    made = _resolve_relative(cwd, made)
                 if not made:
                     continue
                 if cwd and not re.match(
@@ -3471,6 +3620,8 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 return False
             if created_before.get(ref, 99) <= cond_level:
                 return True
+            if extracted_before and "/" not in ref:
+                return True  # archive contents are unknowable
             return any(ref.startswith(made.rstrip("/") + "/")
                        for made in dirs_before)
         norm_guards = {_normalize_ref(g) or g for g in guards}
@@ -3570,7 +3721,12 @@ def _tool_refs(value, key):
         residual = re.sub(
             r"\btype:\s*(?:prompt|agent)\b.*?"
             r"(?=\btype:\s*\w+|\b(?:PreToolUse|PostToolUse"
-            r"|SessionStart|Stop)\s*:|$)", " ", residual,
+            r"|UserPromptSubmit|Notification|Stop"
+            r"|SubagentStop|PreCompact|SessionStart"
+            r"|SessionEnd|PermissionRequest|PostToolUseFailure"
+            r"|SubagentStart|TaskCompleted|TeammateIdle"
+            r"|ConfigChange|WorktreeCreate|WorktreeRemove"
+            r")\s*:|$)", " ", residual,
             flags=re.DOTALL)
         chunks = re.split(r"\bcommand:\s*", residual)[1:]
         for chunk in chunks:
@@ -3614,8 +3770,11 @@ _SOFT_RE = re.compile(
 
 _DANGEROUS_RE = re.compile(
     r"\b(?:curl|wget)\b[^|\n]*(?:\|[^|\n]*)*\|\s*"
-    r"(?:sudo\s+(?:-\w+\s+(?:\S+\s+)?)*|env\s+(?:-\w+\s+)*"
-    r"|command\s+|exec\s+)?(?:/[\w./-]*/)?"
+    r"(?:sudo\s+(?:-\w+\s+(?:\S+\s+)?)*"
+    r"|env\s+(?:-\w+\s+|[A-Za-z_]\w*=\S+\s+)*"
+    r"|timeout\s+(?:-\w+\s+)*[\d.]+[smhd]?\s+"
+    r"|xargs\s+(?:-\w+(?:\s+\S+)?\s+)*"
+    r"|command\s+|exec\s+|setsid\s+)?(?:/[\w./-]*/)?"
     r"(?:sh|bash|zsh|dash|fish|python3?|perl|ruby|node)\b"
     r"|\b(?:curl|wget)\b[^|\n]*\|\s*(?:cat|tee)\b[^|\n]*"
     r"\|\s*(?:sudo\s+(?:-\w+\s+(?:\S+\s+)?)*)?"
@@ -3661,6 +3820,28 @@ def _dangerous_hit(text):
         return False
     if re.match(r"(?:echo|printf)\b", stripped):
         _unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "''", stripped)
+        if re.search(r"\|\s*(?:sudo\s+(?:-\w+\s+)*)?"
+                     r"(?:/\S*/)?(?:sh|bash|zsh|dash|fish"
+                     r"|python3?|perl|ruby|node)\b",
+                     _unquoted):
+            # Quoted content is what the shell receives:
+            # echo '<download pipe>' | sh executes it.
+            _quoted = " ".join(
+                a or b for a, b in re.findall(
+                    r"\"([^\"]*)\"|'([^']*)'", stripped))
+            _content = _quoted or stripped.split("|", 1)[0]
+            if _dangerous_hit(_content) or re.search(
+                    r"\b(?:curl|wget)\b", _content):
+                return True
+            return False  # echo hello | sh runs "hello"
+        if "$(" in stripped or "`" in stripped:
+            _inner = " ".join(re.findall(
+                r"\$\(([^)]*)\)|`([^`]*)`", stripped)[0]
+                ) if re.findall(
+                    r"\$\(([^)]*)\)|`([^`]*)`",
+                    stripped) else ""
+            if _DANGEROUS_RE.search(stripped):
+                return True
         if not _DANGEROUS_RE.search(_unquoted):
             return False
     if not _DANGEROUS_RE.search(text):
@@ -3685,7 +3866,7 @@ def _dangerous_hit(text):
         return False
     return True
 
-def _download_exec_hit(line, state):
+def _download_exec_hit(line, state, bare_ok=True):
     """Two-step download-then-execute tracking across lines
     and fences. `state` maps dest -> verified? and persists
     for the whole document/guide/script: a download in one
@@ -3736,21 +3917,38 @@ def _download_exec_hit(line, state):
     # `echo hi > x.sh`, `cp local.sh x.sh`. `cat x.sh | sh`
     # is execution, not overwrite.
     for m in re.finditer(
-            r"(?:echo|printf|cat)\b[^;\n]*>>?\s*"
-            r"[\"']?([^\s\"';|&]+)"
-            r"|(?:^|[;&|]\s*)(?:cp|mv|install)\b"
-            r"(?:\s+-\w+)*\s+\S+\s+"
-            r"[\"']?([^\s\"';|&]+)[\"']?\s*(?:$|[;&|])",
+            r"(?:echo|printf|cat)\b[^;\n]*>(?<!>>)\s*"
+            r"[\"']?([^\s\"';|&]+)",
             code):
-        downloads.pop((m.group(1) or m.group(2)).lstrip("./"),
+        _d = m.group(1)
+        downloads.pop(_d[2:] if _d.startswith("./") else _d,
                       None)
+    # Taint propagates through copy/move/link; a local
+    # source overwriting a tracked dest clears it (above
+    # only for echo/cat truncation).
+    for m in re.finditer(
+            r"(?:^|[;&|]\s*)(cp|mv|ln|install)\b"
+            r"(?:\s+-\w+)*\s+"
+            r"[\"']?([^\s\"';|&]+)[\"']?\s+"
+            r"[\"']?([^\s\"';|&]+)", code):
+        _src = m.group(2)
+        _src = _src[2:] if _src.startswith("./") else _src
+        _dst = m.group(3)
+        _dst = _dst[2:] if _dst.startswith("./") else _dst
+        if _src in downloads:
+            downloads[_dst] = downloads[_src]
+            if m.group(1) == "mv":
+                downloads.pop(_src, None)
+        elif _dst in downloads and m.group(1) in (
+                "cp", "install"):
+            downloads.pop(_dst, None)
     # Register downloads (position-aware for same-line exec).
     new_dests = []
     def _reg(dest, pos):
         dest = dest.strip("\"'")
         if dest.startswith("./"):
             dest = dest[2:]
-        if not dest or dest.startswith("$"):
+        if not dest:
             return
         if re.search(r"\.(?:sha256|sha512|sig|asc|minisig)$",
                      dest):
@@ -3760,10 +3958,11 @@ def _download_exec_hit(line, state):
             downloads[dest] = False
             new_dests.append((dest, pos))
     for m in re.finditer(
-            r"\bcurl\b[^;\n]*?(?:\s-[a-zA-Z]*o|\s--output)[= ]\s*"
-            r"[\"']?([^\s\"';|&]+)"
-            r"|\bwget\b[^;\n]*?(?:\s-O|\s--output-document)"
-            r"[= ]\s*[\"']?([^\s\"';|&]+)", code):
+            r"\bcurl\b[^;\n]*?(?:\s-[a-zA-Z]*o|\s--output)"
+            r"[= ]?\s*[\"']?([^\s\"';|&]+)"
+            r"|\bwget\b[^;\n]*?(?:\s-[a-zA-Z]*O"
+            r"|\s--output-document)"
+            r"[= ]?\s*[\"']?([^\s\"';|&]+)", code):
         _reg(m.group(1) or m.group(2), m.start())
     for m in re.finditer(
             r"\bcurl\b[^;\n]*?(?:\s-[a-zA-Z]*O[a-zA-Z]*\b"
@@ -3795,9 +3994,14 @@ def _download_exec_hit(line, state):
                 r"([^\s\"';|&]+)", code):
             _reg(m.group(1), m.start())
     for m in re.finditer(
-            r"\bgit\s+clone\b(?:\s+-\w+(?:\s+\S+)?)*\s+"
-            r"(?:https?://|git@)\S+\s+([^\s\"';|&]+)", code):
-        _reg(m.group(1).rstrip("/") + "/.git-clone", m.start())
+            r"\bgit\s+clone\b([^;|&\n]*)"
+            r"|\bgh\s+repo\s+clone\b([^;|&\n]*)", code):
+        _gh = m.group(2) is not None
+        _dest = _clone_dest(
+            _tokens(m.group(2) if _gh else m.group(1)),
+            gh=_gh)
+        if _dest:
+            _reg(_dest.rstrip("/") + "/.git-clone", m.start())
     # Execution of a tracked, unverified download.
     for dest, verified in list(downloads.items()):
         if verified:
@@ -3815,13 +4019,66 @@ def _download_exec_hit(line, state):
             r"(?:(?:/[\w./-]*/)?(?:sh|bash|zsh|dash|fish"
             r"|python3?|perl|ruby|node|php|pwsh|powershell)"
             r"(?:\s+-\w+)*\s+(?:-File\s+)?"
-            r"|source\s+|\.\s+)?"
-            r"[\"']?(?:\./)?" + pat + r"(?:/[^\s\"';|&]+)?"
+            r"|source\s+|\.\s+"
+            + (")?" if bare_ok else ")")
+            + r"[\"']?(?:\./)?" + pat + r"(?:/[^\s\"';|&]+)?"
             r"[\"']?(?:\s|$|[;&|])"
             r"|\bcat\s+[\"']?(?:\./)?" + pat
             + r"[\"']?\s*\|[^;\n]*\b(?:sh|bash|zsh|dash)\b"
             r"|\b(?:sh|bash|zsh|dash)\b[^;\n]*<\s*"
             r"[\"']?(?:\./)?" + pat + r"\b")
+        # Clone then cd in and run: `cd tool && python3
+        # run.py`, or cd on one line and run on the next.
+        if dest.endswith("/.git-clone"):
+            _cd_m = re.search(
+                r"\bcd\s+[\"']?(?:\./)?" + pat
+                + r"/?[\"']?(?:\s*(?:&&|;|\|\|)\s*(.*))?$",
+                code)
+            if _cd_m:
+                state["clone_cwd"] = base
+                _rest = _cd_m.group(1) or ""
+                if re.search(
+                        r"(?:python3?|sh|bash|zsh|node|ruby"
+                        r"|perl|php|make|npm|yarn|pnpm|pip3?"
+                        r"|uv|deno|bun)\b|\./", _rest):
+                    return True
+            elif state.get("clone_cwd") == base:
+                if re.search(r"\bcd\s+\S+", code):
+                    state.pop("clone_cwd", None)
+                elif re.match(
+                        r"\s*(?:sudo\s+)?(?:python3?|sh|bash"
+                        r"|zsh|node|ruby|perl|php|make|npm"
+                        r"|yarn|pnpm|pip3?|uv|deno|bun)\b"
+                        r"|\s*\./", code):
+                    return True
+        # Variable taint: `F=x.sh` then `sh $F` / `./$F`.
+        _vars = state.setdefault("vars", {})
+        for _vm in re.finditer(
+                r"(?:^|[;&|]\s*)(?:export\s+)?"
+                r"([A-Za-z_]\w*)=[\"']?(?:\./)?"
+                + pat + r"[\"']?(?:\s|$|[;&|])", code):
+            _vars[_vm.group(1)] = dest
+        for _vname, _vdest in list(_vars.items()):
+            if _vdest != dest:
+                continue
+            if re.search(
+                    r"(?:sh|bash|zsh|dash|fish|python3?|perl"
+                    r"|ruby|node|source|\.|exec)\s+"
+                    r"[\"']?\$\{?" + re.escape(_vname)
+                    + r"\}?[\"']?(?:\s|$|[;&|])"
+                    r"|(?:^|[;&|]\s*)\./\$\{?"
+                    + re.escape(_vname) + r"\}?", code):
+                return True
+        # Extracting a downloaded archive is the risky step;
+        # the extracted names are unknowable statically.
+        if re.search(r"\.(?:tgz|tar(?:\.\w+)?|zip|7z|rar)$",
+                     base) and re.search(
+                r"\b(?:tar|unzip|7z|unrar|bsdtar)\b[^;\n]*"
+                r"[\"']?(?:\./)?" + pat + r"\b", code):
+            _same = [pos for d, pos in new_dests
+                     if d == dest]
+            if not _same or _same[0] <= code.find(base):
+                return True
         m = re.search(exec_re, code)
         if m:
             # Same-line download must precede the exec.
@@ -3928,12 +4185,16 @@ _CRED_ASSIGN_RE = re.compile(
     r"(?:\"([^\"]{8,})\"|'([^']{8,})'"
     r"|([A-Za-z0-9_\-+/=.~]{12,}))")
 _CRED_XML_RE = re.compile(
-    r"(?i)<\s*[\w.-]*(?:api[_-]?key|client[_-]?secret"
-    r"|access[_-]?token|secret|password|token)\s*>"
+    r"(?i)<\s*[\w.-]*(?:api[_-]?key|api[_-]?secret"
+    r"|client[_-]?secret|private[_-]?key|secret[_-]?key"
+    r"|access[_-]?token|refresh[_-]?token|secret|password"
+    r"|token)\s*>"
     r"\s*([^<\s]{12,})\s*<")
 _CRED_ATTR_RE = re.compile(
-    r"(?i)\b[\w.-]*(?:api[_-]?key|client[_-]?secret"
-    r"|access[_-]?token|secret|password|token)"
+    r"(?i)\b[\w.-]*(?:api[_-]?key|api[_-]?secret"
+    r"|client[_-]?secret|private[_-]?key|secret[_-]?key"
+    r"|access[_-]?token|refresh[_-]?token|secret|password"
+    r"|token)"
     r"\s*=\s*(?:\"([^\"]{12,})\"|'([^']{12,})')")
 
 
@@ -3946,14 +4207,14 @@ def _is_placeholder_value(value, quoted=False):
     # `secret = settings.SECRET_KEY`. Segments naming the
     # credential itself mark it as a variable, however long.
     if not quoted and re.fullmatch(r"[A-Za-z_][\w.]*", value):
+        if "." in value:
+            return True  # attribute reference, not a literal
         words = re.findall(r"[a-z]+", re.sub(
             r"(?<=[a-z])(?=[A-Z])", "_", value).lower())
         if any(w in words for w in (
                 "key", "token", "secret", "password",
                 "credential", "value", "default", "config",
                 "env", "setting", "settings")):
-            return True
-        if "." in value:
             return True
     return False
 
@@ -4029,9 +4290,23 @@ def _secret_scan(text):
         if kind and ln not in seen:
             out.append((kind, ln)); seen.add(ln)
         paren = re.match(
-            r"(?i)\s*[\"']?[\w-]*(?:api[_-]?key|secret"
-            r"|password|passwd|passphrase|token|credential)"
+            r"(?i)\s*[\"']?[\w-]*(?:api[_-]?key|api[_-]?secret"
+            r"|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key"
+            r"|private[_-]?key|secret[_-]?key|access[_-]?token"
+            r"|refresh[_-]?token"
+            r"|secret|password|passwd|passphrase|token"
+            r"|credential)"
             r"[\"']?\s*(?:[:=]|=>)\s*\(?\s*$", line)
+        bearer_next = re.match(
+            r"(?i)\s*[\"']?Authorization[\"']?\s*:\s*"
+            r"[\"']?\s*(?:Bearer|Basic)\s*$", line)
+        if bearer_next and ln < len(lines):
+            nxt = lines[ln].strip().strip("\"'")
+            if len(nxt) >= 12 and not _is_placeholder_value(
+                    nxt, quoted=True):
+                if ln + 1 not in seen:
+                    out.append(("bearer credential", ln + 1))
+                    seen.add(ln + 1)
         if paren and ln < len(lines):
             nxt = lines[ln].strip().strip(",").strip("\"'")
             if len(nxt) >= 12 and not _is_placeholder_value(
@@ -4041,14 +4316,21 @@ def _secret_scan(text):
                     out.append(("credential assignment", ln + 1))
                     seen.add(ln + 1)
         block = re.match(
-            r"(?i)\s*[\"']?[\w-]*(?:api[_-]?key|secret"
-            r"|password|passwd|passphrase|token|credential)"
+            r"(?i)\s*[\"']?[\w-]*(?:api[_-]?key|api[_-]?secret"
+            r"|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key"
+            r"|private[_-]?key|secret[_-]?key|access[_-]?token"
+            r"|refresh[_-]?token"
+            r"|secret|password|passwd|passphrase|token"
+            r"|credential)"
             r"[\"']?\s*:\s*(?:[>|][+-]?\d*)?\s*$", line)
         xml_open = re.match(
-            r"(?i)\s*<\s*[\w.-]*(?:api[_-]?key|secret"
-            r"|password|token)\s*>\s*$", line)
+            r"(?i)\s*<\s*[\w.-]*(?:api[_-]?key|client[_-]?secret"
+            r"|private[_-]?key|secret[_-]?key"
+            r"|access[_-]?token|secret|password|token)\s*>\s*$",
+            line)
         if (block or xml_open) and ln < len(lines):
-            nxt = lines[ln].strip().strip("\"'")
+            nxt = re.sub(r"</[\w.-]+>\s*$", "",
+                         lines[ln].strip()).strip().strip("\"'")
             if len(nxt) >= 12 and not _is_placeholder_value(nxt) \
                     and re.fullmatch(
                         r"[A-Za-z0-9_\-+/=.~]+", nxt):
@@ -5341,7 +5623,9 @@ def lint_skill(skill_dir):
             "PreCompact", "SessionStart", "SessionEnd",
             "PermissionRequest", "PostToolUseFailure",
             "SubagentStart", "TaskCompleted", "TeammateIdle",
-            "ConfigChange", "WorktreeCreate", "WorktreeRemove"}
+            "ConfigChange", "WorktreeCreate", "WorktreeRemove",
+            "Setup", "Elicitation", "ElicitationResult",
+            "Release", "PreRelease", "PostRelease"}
         for _event in re.findall(
                 r"\b([A-Z][A-Za-z]+)\s*:", _hooks):
             if _event not in _known_events and _event not in (
@@ -5578,7 +5862,9 @@ def lint_skill(skill_dir):
         hooks_value = hooks_value.split(":", 1)[1]
     if hooks_value and not hooks_value.startswith("\x00"):
         _hooks_dl = {}
-        if _dangerous_hit(hooks_value) or any(
+        _hooks_cmd_only = " ".join(re.findall(
+            r"\bcommand:\s*([^\n]+)", hooks_value))
+        if _dangerous_hit(_hooks_cmd_only) or any(
                 _download_exec_hit(_chunk, _hooks_dl)
                 for _chunk in re.split(
                     r"\bcommand:\s*|[;\n]", hooks_value)):
@@ -5601,9 +5887,16 @@ def lint_skill(skill_dir):
                     f"a `type: {_tm.group(1)}` hook has no "
                     f"`{_need}:`; it does nothing"))
         known_events = ("PreToolUse", "PostToolUse",
+                        "PostToolUseFailure",
+                        "PermissionRequest",
                         "UserPromptSubmit", "Notification",
-                        "Stop", "SubagentStop", "PreCompact",
-                        "SessionStart", "SessionEnd")
+                        "Stop", "SubagentStart",
+                        "SubagentStop", "PreCompact",
+                        "SessionStart", "SessionEnd",
+                        "TaskCompleted", "TeammateIdle",
+                        "ConfigChange", "WorktreeCreate",
+                        "WorktreeRemove", "Setup",
+                        "Elicitation", "ElicitationResult")
         if ": " in hooks_value and not any(
                 e in hooks_value for e in known_events):
             findings.append(Finding(
@@ -5783,7 +6076,15 @@ def lint_skill(skill_dir):
                 is_cmd = isinstance(marker, tuple)
                 if sub.strip() == (marker[0] if is_cmd
                                    else marker):
-                    state["heredoc"].pop(0)
+                    _done = state["heredoc"].pop(0)
+                    if isinstance(_done, tuple) and len(_done) > 2:
+                        state.setdefault("written", {})[
+                            _done[2]] = "\n".join(_done[3])
+                        state.setdefault("created", {})[
+                            _done[2]] = 0
+                    continue
+                if isinstance(marker, tuple) and len(marker) > 2:
+                    marker[3].append(sub)
                     continue
                 if not is_cmd:
                     continue
@@ -5811,9 +6112,17 @@ def lint_skill(skill_dir):
                 prefix = sub[:hm.start()]
                 if prefix.count('"') % 2 or prefix.count("'") % 2:
                     continue  # quoted "<<EOF" is text, not heredoc
+                _dest_m = re.search(
+                    r">>?\s*[\"']?([^\s\"';|&<]+)", sub)
                 if re.match(r"\s*(?:sh|bash|zsh|dash|python3?"
-                            r"|pwsh|powershell)\b", sub):
+                            r"|pwsh|powershell)\b", sub) \
+                        and not _dest_m:
                     state["heredoc"].append((hm.group(1), True))
+                elif _dest_m:
+                    _d = _dest_m.group(1)
+                    _d = _d[2:] if _d.startswith("./") else _d
+                    state["heredoc"].append(
+                        (hm.group(1), False, _d, []))
                 else:
                     state["heredoc"].append(hm.group(1))
             # A trailing backslash continues the && chain (and
@@ -5848,7 +6157,7 @@ def lint_skill(skill_dir):
     if _open is not None:
         _fence_ranges.append((_open[2], len(body_text)))
 
-    body_dl_state = {}
+    body_dl_events = []  # (line_no, command) in doc order
     def _blank_span(m):
         if any(a <= m.start() < b for a, b in _fence_ranges):
             return "".join("\n" if c == "\n" else " "
@@ -5862,8 +6171,8 @@ def lint_skill(skill_dir):
         # scan (shell fences only).
         if len(m.group(1)) <= 2 and not _line_ignored(line_no):
             stripped = content.strip()
-            if _dangerous_hit(stripped) or _download_exec_hit(
-                    stripped, body_dl_state):
+            body_dl_events.append((line_no, stripped, False))
+            if _dangerous_hit(stripped):
                 findings.append(Finding(
                     "warning", "dangerous-command",
                     "inline command downloads and executes code "
@@ -5955,8 +6264,10 @@ def lint_skill(skill_dir):
                     f"unfinished placeholder: "
                     f"{raw_line.strip()[:80]}",
                     line=body_start + 1 + idx))
-            _exec_dl = _download_exec_hit(
-                raw_line, body_dl_state)
+            if not _ignored(raw_line):
+                body_dl_events.append(
+                    (body_start + 1 + idx, raw_line, True))
+            _exec_dl = False
             _cross_pipe = fence_prev.rstrip().endswith("|") \
                 and re.search(r"\b(?:curl|wget)\b", fence_prev) \
                 and re.match(r"\s*(?:sudo\s+(?:-\w+\s+)*)?"
@@ -6000,6 +6311,19 @@ def lint_skill(skill_dir):
                     state=fence_state)
             else:
                 fence_cwd = _next_cwd(raw_line, fence_cwd)
+    # Download-then-execute in document order, whether the
+    # download was in a fence and the exec inline or reverse:
+    # the inline scan runs before the fence scan, so events
+    # are collected and replayed sorted by line.
+    _dl_state = {}
+    for _ln, _cmd, _bare in sorted(body_dl_events):
+        if _download_exec_hit(_cmd, _dl_state,
+                              bare_ok=_bare):
+            findings.append(Finding(
+                "warning", "dangerous-command",
+                "downloads and executes code; pin and "
+                "verify the download before running it",
+                line=_ln))
     if raw_fence is not None:
         # Everything after an unclosed fence renders as code; the
         # instructions below it never reach the agent as prose.
@@ -6075,7 +6399,9 @@ def lint_skill(skill_dir):
             # is an instruction wherever it sits; a directory
             # tree or output sample does not start that way.
             if re.match(
-                    r"^\s*(?:>\s*)?(?:python3?|py|sh|bash|zsh|"
+                    r"^\s*(?:>\s*)?(?:sudo|env|timeout|command|"
+                    r"exec|setsid|nohup|xargs|git|gh|echo|printf|"
+                    r"magick|python3?|py|sh|bash|zsh|"
                     r"node|ruby|perl|php|pwsh|powershell|deno|"
                     r"bun|tsx|cat|grep|rg|jq|curl|wget|rm|eval|"
                     r"source|\./|\.\\|"
@@ -6248,12 +6574,31 @@ def lint_skill(skill_dir):
             _joined_line(m.start()), _joined_line(m.end()) + 1))
     # `<code>scripts/run.py</code>` / `<pre>python3 scripts/run.py
     # </pre>` reference bundled files like backticks do.
+    _pre_dl_state = {}
     for m in re.finditer(r"<(code|pre)\b[^>]*>([\s\S]*?)</\1\s*>", joined,
                          re.IGNORECASE | re.DOTALL):
         line_no = _joined_line(m.start())
         if _match_ignored(m):
             continue
         inner = html.unescape(_strip_tags(m.group(2)))
+        for _off, _iline in enumerate(inner.splitlines()):
+            if _dangerous_hit(_iline.strip()):
+                findings.append(Finding(
+                    "warning", "dangerous-command",
+                    "<pre>/<code> command downloads and "
+                    "executes code or deletes from the "
+                    "filesystem root; pin and verify the "
+                    "download, scope the delete",
+                    line=line_no + _off))
+            if _download_exec_hit(_iline.strip(),
+                                  _pre_dl_state,
+                                  bare_ok=False):
+                findings.append(Finding(
+                    "warning", "dangerous-command",
+                    "<pre>/<code> downloads and executes "
+                    "code; pin and verify the download "
+                    "before running it",
+                    line=line_no + _off))
         _collect_refs(inner, line_no, absolute=True)
     def _title_placeholder(title, line_no):
         # The destination may be finished while its title is not:
@@ -7071,23 +7416,70 @@ def lint_skill(skill_dir):
                     if dest and not dest.startswith(
                             ("data:", "#")):
                         _guide_link(dest, fragment, guide_line)
+            for label in SHORTCUT_REF_RE.findall(prose_raw):
+                if not label.startswith("^"):
+                    folded = unicodedata.normalize(
+                        "NFC", " ".join(label.split())
+                    ).casefold()
+                    g_used.setdefault(folded, guide_line)
             for label in SHORTCUT_IMAGE_RE.findall(prose_raw):
                 folded = unicodedata.normalize("NFC", " ".join(label.split())).casefold()
                 if any(ch.isalpha() for ch in folded):
                     g_used.setdefault(folded, guide_line)
-            if re.match(r"^ {4}\S", raw) and re.match(
-                    r"^\s*(?:python3?|sh|bash|node|cat|grep|"
-                    r"\./|\.\\|scripts/|references/)", raw):
+            if re.match(r"^(?: {4}|\t)\S", raw) and re.match(
+                    r"^\s*(?:sudo|env|timeout|command|exec|"
+                    r"setsid|nohup|xargs|git|gh|echo|printf|"
+                    r"magick|python3?|py|sh|bash|zsh|node|ruby|"
+                    r"perl|php|pwsh|powershell|deno|bun|tsx|cat|"
+                    r"grep|rg|jq|curl|wget|rm|eval|source|"
+                    r"\./|\.\\|scripts/|references/|assets/)",
+                    raw):
+                if _dangerous_hit(raw.strip()) or \
+                        _download_exec_hit(
+                            raw.strip(), g_dl_state):
+                    findings.append(Finding(
+                        "warning", "dangerous-command",
+                        f"in `{rel}`: indented command "
+                        "downloads and executes code or "
+                        "deletes from the filesystem root",
+                        line=guide_line, file=rel))
                 for found in _command_refs(raw.strip()):
                     _guide_ref(
                         found[0] if isinstance(found, tuple)
                         else found, guide_line)
             for ref in re.findall(
                     r"`([^`\s]+(?:\s[^`]*)?)`", raw):
+                if _dangerous_hit(ref.strip()) or \
+                        _download_exec_hit(
+                            ref.strip(), g_dl_state,
+                            bare_ok=False):
+                    findings.append(Finding(
+                        "warning", "dangerous-command",
+                        f"in `{rel}`: inline command "
+                        "downloads and executes code or "
+                        "deletes from the filesystem root",
+                        line=guide_line, file=rel))
                 for found in _command_refs(ref, absolute=True):
                     _guide_ref(
                         found[0] if isinstance(found, tuple)
                         else found, guide_line)
+        for m in re.finditer(
+                r"<(code|pre)\b[^>]*>([\s\S]*?)</\1\s*>",
+                guide, re.IGNORECASE):
+            _inner = html.unescape(_strip_tags(m.group(2)))
+            _base_line = guide.count("\n", 0, m.start()) + 1
+            for _off, _iline in enumerate(
+                    _inner.splitlines()):
+                if _dangerous_hit(_iline.strip()) or \
+                        _download_exec_hit(
+                            _iline.strip(), g_dl_state,
+                            bare_ok=False):
+                    findings.append(Finding(
+                        "warning", "dangerous-command",
+                        f"in `{rel}`: <pre>/<code> command "
+                        "downloads and executes code or "
+                        "deletes from the filesystem root",
+                        line=_base_line + _off, file=rel))
         for label, (raw_target, line_no) in g_defs.items():
             if label in g_used:
                 dest, fragment, _ = _link_parts(raw_target)
@@ -7188,10 +7580,45 @@ def lint_skill(skill_dir):
                      if f.is_file()]
     if script_files:
         for script in sorted(set(script_files)):
-            if not script.is_file() or script.stat().st_size \
-                    > 1_000_000 or _escapes(
-                        skill_dir,
-                        str(script.relative_to(skill_dir))):
+            if not script.is_file() or _escapes(
+                    skill_dir,
+                    str(script.relative_to(skill_dir))):
+                continue
+            if script.stat().st_size > 1_000_000:
+                # Never silently skip: scan the first 5 MB
+                # for secrets/dangerous shapes and say so.
+                _rel_big = str(script.relative_to(skill_dir))
+                findings.append(Finding(
+                    "warning", "large-referenced-file",
+                    f"`{_rel_big}` is "
+                    f"{script.stat().st_size} bytes; secret/"
+                    "dangerous scanning covers the first "
+                    "5,000,000", file=_rel_big))
+                try:
+                    with open(script, "rb") as _fh:
+                        _big = _fh.read(5_000_000).decode(
+                            "utf-8", errors="replace")
+                except OSError:
+                    continue
+                for _kind, _ln in _secret_scan(_big):
+                    findings.append(Finding(
+                        "error", "secret-in-skill",
+                        f"possible {_kind} in `{_rel_big}`; "
+                        "remove it and rotate the credential",
+                        line=_ln, file=_rel_big))
+                _big_dl = {}
+                for _ln, _line in enumerate(
+                        _big.splitlines(), start=1):
+                    if (_dangerous_hit(_line)
+                            or _download_exec_hit(
+                                _line, _big_dl)) \
+                            and not _ignored(_line):
+                        findings.append(Finding(
+                            "warning", "dangerous-command",
+                            f"`{_rel_big}` downloads and "
+                            "executes code or deletes from "
+                            "the filesystem root",
+                            line=_ln, file=_rel_big))
                 continue
             if script.suffix.lower() not in (
                     ".py", ".pyw", ".sh", ".bash", ".js", ".ts",
@@ -7577,10 +8004,13 @@ def lint_skill(skill_dir):
     # hiding inside this one, a body that is only a heading and
     # an example.
     for _root, _dirs, _files in os.walk(skill_dir):
-        _dirs[:] = [d for d in _dirs if d not in (
-            ".git", "node_modules", "__pycache__")]
+        _had_env = any(d.lower() in (
+            ".venv", "venv", "node_modules") for d in _dirs)
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", "node_modules", "__pycache__", ".venv",
+            "venv", ".tox", ".mypy_cache", ".pytest_cache")]
         if Path(_root) != skill_dir and not _dirs \
-                and not _files:
+                and not _files and not _had_env:
             _rel = str(Path(_root).relative_to(skill_dir))
             findings.append(Finding(
                 "warning", "empty-bundled-dir",
@@ -7588,7 +8018,9 @@ def lint_skill(skill_dir):
                 "the files the body promises in it"))
     _nested = [n for n in sorted(skill_dir.rglob("SKILL.md"))
                if n.parent != skill_dir
-               and ".git" not in n.parts]
+               and not {".git", ".venv", "venv",
+                        "node_modules", "__pycache__"}
+               & {part.lower() for part in n.parts}]
     for nested in _nested[:20]:
         findings.append(Finding(
             "warning", "nested-skill-md",
@@ -7618,7 +8050,11 @@ def lint_skill(skill_dir):
         seen_case = {}
         entries = []
         for _root, _dirs, _files in os.walk(skill_dir):
-            _dirs[:] = [d for d in _dirs if d != ".git"]
+            _dirs[:] = [d for d in _dirs if d.lower()
+                        not in (".git", "node_modules",
+                                "__pycache__", ".venv", "venv",
+                                ".tox", ".mypy_cache",
+                                ".pytest_cache")]
             entries += [Path(_root) / d for d in _dirs]
             entries += [Path(_root) / f for f in _files]
         entries.sort()
@@ -7698,7 +8134,9 @@ def lint_skill(skill_dir):
     # and OS metadata travel with every copy for nothing.
     _junk, _total_bytes, _total_files = [], 0, 0
     for _root, _dirs, _files in os.walk(skill_dir):
-        _dirs[:] = [d for d in _dirs if d != ".git"]
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", "node_modules", "__pycache__", ".venv",
+            "venv", ".tox", ".mypy_cache", ".pytest_cache")]
         for _name in _files:
             _total_files += 1
             _path = Path(_root) / _name
@@ -7790,8 +8228,9 @@ def lint_skill(skill_dir):
             pass
     # Nested auto-exec config and *.pth anywhere in the tree.
     for _root, _dirs, _files in os.walk(skill_dir):
-        _dirs[:] = [d for d in _dirs if d not in (
-            ".git", "node_modules", "__pycache__")]
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", "node_modules", "__pycache__", ".venv",
+            "venv", ".tox", ".mypy_cache", ".pytest_cache")]
         for _name in _files:
             _rel = str((Path(_root) / _name).relative_to(
                 skill_dir))
@@ -7835,8 +8274,10 @@ def lint_skill(skill_dir):
                    ".woff2", ".mp3", ".mp4", ".pyc", ".exe",
                    ".dll", ".so", ".dylib", ".class", ".jar")
     for _root, _dirs, _files in os.walk(skill_dir):
-        _dirs[:] = [d for d in _dirs if d not in (
-            ".git", "__pycache__")]
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", "__pycache__", ".venv", "venv",
+            "node_modules", ".tox", ".mypy_cache",
+            ".pytest_cache")]
         for _name in sorted(_files):
             _path = Path(_root) / _name
             _rel = str(_path.relative_to(skill_dir))
@@ -7866,6 +8307,8 @@ def lint_skill(skill_dir):
                         ".ts", ".rb", ".pl", ".ps1", ".bat",
                         ".cmd"):
                 continue  # scanned with scripts above
+            if not _path.is_file():
+                continue  # FIFO/device: opening would hang
             try:
                 _size = _path.stat().st_size
                 with open(_path, "rb") as _fh:

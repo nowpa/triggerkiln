@@ -61,7 +61,10 @@ jobs:
               if release_date < datetime.date(2026, 12, 26):
                   sys.exit("release date precedes the "
                            "2026-12-26 floor for this line")
-              if release_date > datetime.date.today():
+              _today_taipei = datetime.datetime.now(
+                  datetime.timezone(
+                      datetime.timedelta(hours=8))).date()
+              if release_date > _today_taipei:
                   sys.exit("release date is in the future; "
                            "tag on the designated date")
               citation = pathlib.Path(

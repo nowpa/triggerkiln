@@ -143,6 +143,29 @@
   hygiene: README.zh-TW, ACCESSIBILITY.md,
   .well-known/security.txt, .github/labels.yml (mirrors the
   remote 17 labels), and the OpenSSF Scorecard workflow.
+- Audit round 15 (A/B/C paired must-flag/must-clean):
+  clone flag values are not positionals (`git clone
+  --depth 1 <url>` clones into the repo basename, then
+  running or `cd`-ing into it flags; `gh repo clone … --
+  --depth 1` likewise); benign `echo hello | sh` stays
+  clean while a quoted download-pipe piped to a shell
+  flags; indented wrapper commands (`sudo curl … | sh`)
+  and `<pre>`/`<code>` commands are checked like fences
+  and inline code, in guides too (shortcut-reference
+  guides included); download taint follows variable
+  assignment (`F=x.sh; sh $F`) and archive extraction;
+  `curl … | xargs sh` flags; `--jit`/`--without-jit` are
+  boolean interpreter flags, not value flags; magick
+  subcommand/generic option values (`-format %w`,
+  `-geometry +5+5`, `-resize 50%`) are not input files,
+  while bare inputs after `cd` are checked; hooks events
+  SubagentStart/PermissionRequest/TaskCompleted/
+  ConfigChange/WorktreeCreate/WorktreeRemove/Setup/
+  Elicitation are known; local `.venv/`/`venv/`/
+  `node_modules/` trees are not shipped files (secrets,
+  auto-exec, nested-skill, and size scans skip them),
+  while `vendor/` still is. Competitor star counts
+  re-checked 2026-12-26 (agnix 531★, lintlang 159★).
 - Tests: 99.
 
 ## 0.2.5 — 2026-12-25
