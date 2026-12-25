@@ -15,6 +15,8 @@ jobs:
   release:
     permissions:
       contents: write
+      actions: read
+      security-events: read
       id-token: write
       attestations: write
     timeout-minutes: 15
@@ -64,9 +66,10 @@ jobs:
               _today_taipei = datetime.datetime.now(
                   datetime.timezone(
                       datetime.timedelta(hours=8))).date()
-              if release_date > _today_taipei:
-                  sys.exit("release date is in the future; "
-                           "tag on the designated date")
+              if release_date != _today_taipei:
+                  sys.exit("release date must equal today "
+                           "(Asia/Taipei), the designated "
+                           "date; do not tag early or late")
               citation = pathlib.Path(
                   "CITATION.cff").read_text(encoding="utf-8")
               if f"date-released: {match.group(1)}" \
@@ -87,6 +90,50 @@ jobs:
               sys.exit(f"CHANGELOG.md section for {version} is empty")
           pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
+      - name: Verify CI and CodeQL green on tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          conclusion="$(gh api \
+            "repos/${{ github.repository }}/actions/runs?head_sha=${sha}&event=push&per_page=50" \
+            --jq '[.workflow_runs[] | select(.name == "CI" and .event == "push" and .head_branch == "main" and .status == "completed")][0].conclusion // "none"')"
+          if [ "$conclusion" != "success" ]; then
+            echo "CI push-on-main conclusion" \
+              "for ${sha} is '${conclusion}', not" \
+              "success; push main, wait for green," \
+              "then tag the same day" >&2
+            exit 1
+          fi
+          # CodeQL default setup runs as a dynamic workflow
+          # ("Push on main", event=dynamic), never as a push
+          # run named CodeQL, so query code-scanning analyses
+          # for this exact commit on main instead. An uploaded
+          # analysis for the SHA plus zero open alerts below
+          # is the green signal; a cancelled/queued scan
+          # uploads nothing and fails closed here.
+          analyses="$(gh api \
+            "repos/${{ github.repository }}/code-scanning/analyses?ref=refs/heads/main&per_page=100" \
+            --jq "[.[] | select(.commit_sha == \"${sha}\" and .tool.name == \"CodeQL\")] | length")"
+          if [ "$analyses" = "0" ]; then
+            echo "no CodeQL analysis for ${sha} on main;" \
+              "push main, wait for the CodeQL re-scan," \
+              "then tag the same day" >&2
+            exit 1
+          fi
+          # Only CodeQL alerts gate the tag: Scorecard SARIF
+          # uploads must not race/block a release (its
+          # allowlist/first run is a separate decision).
+          open_alerts="$(gh api --paginate \
+            "repos/${{ github.repository }}/code-scanning/alerts?state=open&ref=refs/heads/main&tool_name=CodeQL&per_page=100" \
+            --jq 'length' \
+            | awk '{s += $1} END {print s + 0}')"
+          if [ "$open_alerts" != "0" ]; then
+            echo "${open_alerts} open code-scanning" \
+              "alert(s) on main; fix or dismiss with" \
+              "reason and re-scan before tagging" >&2
+            exit 1
+          fi
       - name: Package release zip and checksum
         env:
           TAG: ${{ github.ref_name }}
@@ -118,24 +165,49 @@ jobs:
               sys.exit(f"internal files in release zip: {bad}")
           prefix = f"triggerkiln-{version}/"
           exact = {n[len(prefix):] for n in names
-                   if n.startswith(prefix)}
-          for required in ("triggerkiln.py", "README.md",
-                           "README.zh-TW.md",
-                           "ACCESSIBILITY.md", "LICENSE",
-                           "CHANGELOG.md", "CITATION.cff",
-                           "SECURITY.md", "SUPPORT.md",
+                   if n.startswith(prefix)
+                   and not n.endswith("/")}
+          allowlist = {
+                           ".gitattributes",
+                           ".github/CODEOWNERS",
+                           ".github/ISSUE_TEMPLATE/bug_report.md",
+                           ".github/ISSUE_TEMPLATE/config.yml",
+                           ".github/ISSUE_TEMPLATE/feature_request.md",
+                           ".github/dependabot.yml",
+                           ".github/labels.yml",
+                           ".github/pull_request_template.md",
+                           ".github/workflows/ci.yml",
+                           ".github/workflows/dependency-review.yml",
+                           ".github/workflows/release.yml",
+                           ".github/workflows/scorecard.yml",
+                           ".gitignore",
+                           ".pre-commit-hooks.yaml",
+                           "action.yml",
+                           "pyproject.toml",
+                           ".well-known/security.txt",
+                           "ACCESSIBILITY.md",
+                           "CHANGELOG.md",
+                           "CITATION.cff",
                            "CODE_OF_CONDUCT.md",
                            "CONTRIBUTING.md",
-                           ".well-known/security.txt",
-                           ".github/labels.yml",
-                           ".github/workflows/scorecard.yml",
-                           "skills/trigger-kiln/SKILL.md",
-                           "skills/trigger-kiln/scripts/"
-                           "triggerkiln.py",
+                           "LICENSE",
+                           "README.md",
+                           "README.zh-TW.md",
+                           "SECURITY.md",
+                           "SUPPORT.md",
+                           "examples/broken-skill/SKILL.md",
                            "examples/good-skill/SKILL.md",
-                           "examples/broken-skill/SKILL.md"):
-              if required not in exact:
-                  sys.exit(f"release zip missing {required}")
+                           "examples/good-skill/scripts/check.py",
+                           "skills/trigger-kiln/LICENSE",
+                           "skills/trigger-kiln/SKILL.md",
+                           "skills/trigger-kiln/scripts/triggerkiln.py",
+                           "tests/test_triggerkiln.py",
+                           "triggerkiln.py"}
+          if exact != allowlist:
+              sys.exit(
+                  "release zip must match the exact "
+                  f"allowlist; extra={sorted(exact-allowlist)} "
+                  f"missing={sorted(allowlist-exact)}")
           PY
           rm -rf /tmp/zip-smoke && mkdir -p /tmp/zip-smoke
           unzip -q "dist/triggerkiln-${version}.zip" -d /tmp/zip-smoke
@@ -174,14 +246,13 @@ jobs:
         run: |
           version="${TAG#v}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              "dist/triggerkiln-${version}.zip" \
-              "dist/triggerkiln-${version}.zip.sha256" --clobber
-          else
-            gh release create "${TAG}" \
-              "dist/triggerkiln-${version}.zip" \
-              "dist/triggerkiln-${version}.zip.sha256" \
-              --title "TriggerKiln ${TAG}" \
-              --notes-file release-notes.md \
-              --verify-tag
+            echo "release ${TAG} already exists; releases" \
+              "are immutable, bump the version instead" >&2
+            exit 1
           fi
+          gh release create "${TAG}" \
+            "dist/triggerkiln-${version}.zip" \
+            "dist/triggerkiln-${version}.zip.sha256" \
+            --title "TriggerKiln ${TAG}" \
+            --notes-file release-notes.md \
+            --verify-tag

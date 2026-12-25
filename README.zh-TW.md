@@ -22,5 +22,20 @@ python3 triggerkiln.py test path/to/skill
 
 Exit code：0 乾淨（或只有 warning 且未加 `--strict`）、
 1 有 error（或 `--strict` 下有 warning）、2 用法/IO 錯誤。
+`--strict` 會把 warning 也變成失敗；既有 skill 第一次開
+通常需要一輪清理，建議先不加 `--strict` 跑完再開啟。
+
+**防冒名：** 本專案沒有 PyPI 套件，不要
+`pip install triggerkiln`（同名套件不是本專案）。
+固定版本請用 GitHub Release 的 zip，並驗證 SHA-256：
+Linux `sha256sum -c triggerkiln-X.Y.Z.zip.sha256`、
+macOS `shasum -a 256 -c …`、Windows PowerShell
+`Get-FileHash triggerkiln-X.Y.Z.zip -Algorithm SHA256`
+後比對 `.sha256` 檔內容；解壓 Windows 用
+`Expand-Archive`。Windows 上 `python3` 不在 PATH 時改用
+`python` 或 `py`。
+
 完整檢查清單（68 個 check id）、已知限制與競品比較見英文
-[README.md](README.md)。
+[README.md](README.md)。引用本專案請用
+[CITATION.cff](CITATION.cff)（範圍僅限 TriggerKiln
+本身，不含被檢查的 skill）。

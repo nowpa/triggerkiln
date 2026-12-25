@@ -18,10 +18,16 @@ runnable example behind it.
 
 ## Maintainer releases
 
-One project per day (Asia/Taipei); only tag on the
-coordinator-designated release date, and push `main` and the tag
-in the same batch so the bundled skill's blob/raw links for the
-new version never 404. Bump `__version__` in `triggerkiln.py`,
+One project per day (Asia/Taipei); only release on the
+coordinator-designated date. Push `main` first, wait for CI
+and CodeQL to complete green on that exact commit (cancelled
+or queued runs do not count; CodeQL default setup is a
+dynamic workflow, so the release guard checks code-scanning
+analyses for the tagged SHA plus zero open CodeQL alerts),
+then push the tag the same day.
+The bundled skill's version-pinned blob/raw links 404 between
+the `main` push and the tag; keep that window short and do not
+announce until the tag and release exist. Bump `__version__` in `triggerkiln.py`,
 sync the bundled skill copy byte-identical (`cmp`), date the
 `## X.Y.Z — unreleased` section in `CHANGELOG.md` with the
 release date, set `CITATION.cff` version and `date-released` to

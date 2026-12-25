@@ -1,0 +1,57 @@
+name: "TriggerKiln"
+description: "Lint an agent skill folder (SKILL.md): trigger description, dead links, missing scripts, placeholders, over-broad grants."
+author: "nowpa"
+branding:
+  icon: "check-circle"
+  color: "orange"
+inputs:
+  path:
+    description: "Path to the skill folder (or its SKILL.md)"
+    required: false
+    default: "."
+  strict:
+    description: "Fail on warnings too (true/false)"
+    required: false
+    default: "false"
+  python-executable:
+    description: "Python 3.9+ executable to run TriggerKiln with"
+    required: false
+    default: "python3"
+outputs:
+  errors:
+    description: "Number of lint errors"
+    value: ${{ steps.lint.outputs.errors }}
+  warnings:
+    description: "Number of lint warnings"
+    value: ${{ steps.lint.outputs.warnings }}
+  exit-code:
+    description: "TriggerKiln exit code (0 clean, 1 findings, 2 usage/IO)"
+    value: ${{ steps.lint.outputs.exit-code }}
+runs:
+  using: "composite"
+  steps:
+    - id: lint
+      shell: bash
+      env:
+        TK_PATH: ${{ inputs.path }}
+        TK_STRICT: ${{ inputs.strict }}
+        TK_PYTHON: ${{ inputs.python-executable }}
+        TK_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set +e
+        args=("$TK_ACTION_PATH/triggerkiln.py" lint "$TK_PATH" --format json)
+        if [ "$TK_STRICT" = "true" ]; then
+          args+=(--strict)
+        fi
+        out="$("$TK_PYTHON" "${args[@]}")"
+        code=$?
+        set -e
+        printf '%s\n' "$out"
+        errors="$(printf '%s' "$out" | "$TK_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("errors", 0))' 2>/dev/null || echo 0)"
+        warnings="$(printf '%s' "$out" | "$TK_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("warnings", 0))' 2>/dev/null || echo 0)"
+        {
+          echo "errors=$errors"
+          echo "warnings=$warnings"
+          echo "exit-code=$code"
+        } >> "$GITHUB_OUTPUT"
+        exit "$code"

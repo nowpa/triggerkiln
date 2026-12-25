@@ -2,6 +2,121 @@
 
 ## 0.2.6 — unreleased
 
+- Round 22 (A/B/C residuals): PowerShell/wrapper/runner
+  `:*` grants and exact exec flags (rg --pre, fd -x,
+  gh alias --shell, git grep pager) flag; write+exec
+  covers env/timeout/uv-run wrappers and skill-dir
+  write paths; MCP legal grants
+  (`mcp__github__search`) stay clean; wiki namespaces/
+  interwiki/C++ attributes/bash tests/escaped links/
+  Obsidian basenames and keyboard notation
+  (`[Ctrl][C]`) stay clean; registry backtick paths
+  match link/fence forms; official pip/yarn registries
+  stay clean, plain-http registry and non-official
+  bun/gem/dotnet registries flag; lorem topic verbs
+  (Check/Scan/Find/Remove) stay clean.
+
+- Rounds 20–21 (A/B/C NO-GO residuals, paired tests):
+  every `Tool(:*)`/`Tool(**)`/`Tool(?:*)` grant flags
+  (scoped forms like `PowerShell(Get-ChildItem:*)`,
+  `Skill(review:*)`, `WebFetch(domain:example.com:8080)`,
+  `CronCreate(0 9 * * *)` stay clean); bare read-only
+  tools (Read/Grep/Glob/WebSearch) stay clean while bare
+  state-changing tools warn; write grants to auto-exec
+  config (.mcp.json/.envrc/devcontainer/.codex),
+  `tar:*`/`curl:*`/`git log:*` flag-appending grants,
+  Windows-env credential paths, and `**/.env`-style
+  grants flag. License file paths (`docs/LICENSE.txt`,
+  `licenses/MIT.txt`, `(LICENSE)`, `LICENSE,`) must
+  resolve inside the skill; `see LICENSE.` and
+  `LicenseRef-*` stay clean. Shebang `env -i/-u/--chdir/
+  -Spython3`, `pythonw`, and `uv run --script` forms are
+  recognised. Named arguments are prose-only: fenced/
+  inline code, math, shell-assigned, defaulted, and
+  JSON-Schema/Mongo `$` keys stay clean, undeclared
+  prose `$target` warns, `$1` is the first declared
+  argument. Hook prompt/statusMessage text no longer
+  reads as structure; wrong-case/typo/match-all matchers
+  and empty hook values warn; plain `curl … | sh` in a
+  hook command still flags. Write+exec cross-grants
+  cover globs, NotebookEdit, `uv run`/`env`, `.ts`,
+  quoted/`//` paths, and hook commands. Real fence
+  languages (typescript/javascript/rescript/…) are not
+  shell typos (`bashh` still warns); adjacent bracket
+  notation (`[A♠][K♠]`, `[STR][DEX]`) and indexing
+  (`df[["name"]]`, `[[nodiscard]]`, `[[ -f ]]`) stay
+  clean while `[guide][g]`/`[[missing]]` still error.
+  Variable expansion is budgeted (no exponential blowup,
+  no `re.sub` back-reference crash), globstar repeats
+  collapse, referenced-file checks are memoised, walks
+  are entry-budgeted, and report label/detail/file text
+  is ANSI/bidi/surrogate-cleaned and Markdown-escaped.
+  GitHub Action + pre-commit hook definitions and
+  `pyproject.toml` (pre-commit/local install only; no
+  PyPI package) ship in-tree. Tests: 103.
+
+- Round 20 (A/B/C NO-GO residuals): bare/wildcard
+  `PowerShell`/`CronCreate`/`Monitor`/`Skill(*)`/
+  `Agent(*)`/`WebFetch(domain:*)` and `mcp__*__*` grants
+  flag, while `WebFetch(domain:example.com:8080)` stays
+  clean (host:port is not a scheme); named body arguments
+  (`$target`) need an `arguments:` declaration;
+  backticked `license:` is an error; hook event/type/enum
+  case and non-positive/non-numeric hook `timeout:` warn;
+  escaped-quote frontmatter keys parse; direct execution
+  from `allowed-tools`/`hooks` gets the same +x/shebang
+  checks as body fences, with a full shebang language
+  matrix and unknown `env` interpreters flagged; nested
+  `usercustomize.py`/`package.json` are auto-exec config;
+  extensionless Python-shebang files are compile-checked
+  by `test`; wildcard script-path, write+exec cross,
+  directory-wide, `PYTHONPATH`/`NODE_PATH`/classpath,
+  PHP `auto_prepend_file`, and `uv --with`/`--project`
+  grants flag. False-positive fixes: inline math is
+  masked and ChordPro `[Am][G]` / concentration
+  `[Na+][Cl-]` / PGN tag pairs are not undefined
+  references; legitimate RTL marks (LRM/RLM/ALM) stay
+  clean while bidi overrides still warn; Stripe
+  test-mode keys, decorative empty-alt images, lone
+  backticked identifiers, bibliography citations, and
+  removed-flag history (`--check-overlap` was removed)
+  stay clean. Report output strips ANSI/control/bidi
+  injection and escapes Markdown table/HTML breakers.
+  CI gains a bundled-copy byte-compare and a 10s
+  dogfood performance budget. Competitor stars
+  re-checked live 2026-12-26 (agnix 531★, alint 176★ —
+  README/CHANGELOG/QUEUE unified).
+
+- Rounds 17–19 (A/B/C paired audits): single-quote
+  concatenation substitution, placeholder/secret shapes
+  (Discord/Twilio/Doppler/Vault/…; AWS documentation example
+  and env-without-fallback stay clean, env fallback secrets
+  flag), SSRF bare `//host`/percent-encoded/IPv6 hosts,
+  checksum semantics (cross-line verification only gates
+  execution under `set -e`/`&&`; defined `EXPECTED` hash
+  verifies, undefined or same-origin checksum does not),
+  persistence writes (`$HOME/.bashrc`, `authorized_keys`,
+  cron/systemd/agent config), clone `--upload-pack`,
+  directory-copy taint, cross-file download state (shell,
+  guide fence, and Python `urlretrieve`), wrapper/absolute
+  allowed-tools grants, guide soft-context downgrade,
+  block-prompt/headers hook parsing, UTF-16 secret scan,
+  and release guards (CI/CodeQL-green + designated-date
+  check, no `--clobber`, exact zip allowlist, CI init
+  skeleton asserts exactly 6 warnings). Round 19:
+  SSRF bare-host/IPv6-with-port/wildcard-nip.io hosts,
+  negated checksum pipelines never verify (the
+  `if ! …; then exit 1; fi` gate stays clean), clone
+  attached `-c`/`-u` and `ext::` transports, wrapper
+  long flags (attached and separated) in grants,
+  download-exec and pipes, `LD_PRELOAD` from
+  home/tmp and preload grants, credential-file
+  persistence writes, and release guards
+  (`actions: read` + `security-events: read`,
+  push-on-main CI/CodeQL only, zero open
+  code-scanning alerts, zip allowlist ignores
+  directory entries).
+
 - Round 16 (A/B/C paired audit): magick montage/compare/
   mogrify outputs and two-value options, clone flag values,
   curl/wget combined/attached output flags, heredoc content
@@ -176,8 +291,8 @@
   `node_modules/` trees are not shipped files (secrets,
   auto-exec, nested-skill, and size scans skip them),
   while `vendor/` still is. Competitor star counts
-  re-checked 2026-12-26 (agnix 531★, lintlang 159★).
-- Tests: 100.
+  re-checked 2026-12-26 (agnix 531★, alint 176★, lintlang 159★; re-checked live 2026-12-26, release-day re-check still required).
+- Tests: 103.
 
 ## 0.2.5 — 2026-12-25
 

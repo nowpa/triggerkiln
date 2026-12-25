@@ -16,6 +16,31 @@ Zero dependencies — Python 3.9+ standard library only (CI tests
 job runs in CI but is not yet a required branch-protection check). No network,
 no telemetry, your files never leave your machine.
 
+For `SKILL.md` agent-skill folders — the format used by
+Claude Code skills and compatible agent-skill loaders
+(Codex / Cursor-style skill folders included). It lints
+the folder you ship, whichever loader reads it; it does
+not install skills or talk to any registry.
+
+```mermaid
+flowchart LR
+    A[name + description<br/>the trigger] --> B{TriggerKiln lint}
+    C[body links + scripts<br/>dead refs, secrets] --> B
+    D[allowed-tools + hooks<br/>over-broad grants] --> B
+    B -->|exit 0| E[ship it]
+    B -->|exit 1| F[fix the finding]
+    B -->|exit 2| G[usage / IO error]
+```
+
+| You want to… | Run |
+|---|---|
+| Start a new skill | `python3 triggerkiln.py init my-skill` |
+| Check a skill before shipping | `python3 triggerkiln.py lint path/to/skill` |
+| Fail CI on warnings too | add `--strict` (warnings become exit 1; expect a first-run cleanup pass on existing skills) |
+| Machine-readable findings | add `--format json` |
+| Smoke-test bundled Python | `python3 triggerkiln.py test path/to/skill` |
+| Compare triggers across skills | not shipped — `--check-overlap` is roadmap, see below |
+
 ## See it in 10 seconds
 
 ```bash
@@ -63,6 +88,22 @@ python3 triggerkiln.py lint examples/broken-skill
 
 Release zips also carry a GitHub build-provenance attestation
 (`gh attestation verify triggerkiln-X.Y.Z.zip --repo nowpa/triggerkiln`).
+
+In CI (GitHub Actions; any runner with Python 3.9+ works
+the same — the composite Action definition ships in-tree
+at `action.yml`, not yet on the Marketplace; see
+"Use it in CI" below):
+
+```yaml
+- uses: actions/checkout@v4
+- name: Lint skills
+  run: |
+    git clone --depth 1 https://github.com/nowpa/triggerkiln.git /tmp/triggerkiln
+    python3 /tmp/triggerkiln/triggerkiln.py lint path/to/skill --strict
+```
+
+Pin a release zip + SHA-256 (above) instead of cloning
+`main` if you need a reproducible gate.
 
 ## Usage
 
@@ -418,7 +459,7 @@ than skills alone),
 283★ (spec validation plus link/reference checks),
 [thedaviddias/skill-check](https://github.com/thedaviddias/skill-check)
 196★, [alint-dev/alint](https://github.com/alint-dev/alint)
-175★, [hermes-labs-ai/lintlang](https://github.com/hermes-labs-ai/lintlang)
+176★, [hermes-labs-ai/lintlang](https://github.com/hermes-labs-ai/lintlang)
 159★, [skillland-io/skills](https://github.com/skillland-io/skills)
 158★, [stbenjam/skillsaw](https://github.com/stbenjam/skillsaw)
 80★,
@@ -440,18 +481,50 @@ analysis cannot.
 ## Roadmap
 
 Recorded from user/friend feedback, not yet shipped and not
-claimed above: trigger-collision checking across a skills
-directory, token-budget reporting per skill, `--target`
-loader profiles, `--fix` for mechanical findings, a GitHub
-Action and pre-commit hook definition, and packaging
-(PyPI/Homebrew) — each needs its own design/false-positive
-budget before it lands. Cross-skill collision and packaging
-are deferred, not silently absent.
+claimed above: trigger-collision / overlap checking across
+a skills directory (a future `--check-overlap`; it does
+not exist in the CLI today and passing it is a usage
+error), per-skill token-budget reporting beyond the
+60k-char `body-too-long` warning, `--target`
+loader profiles, `--fix` for mechanical findings, and
+packaging (PyPI/Homebrew) — each needs its own
+design/false-positive budget before it lands. Cross-skill
+collision and packaging are deferred, not silently absent.
+The GitHub Action (`action.yml`) and pre-commit hook
+(`.pre-commit-hooks.yaml`) definitions ship in-tree; the
+Action is not yet listed on the GitHub Marketplace, and
+`pyproject.toml` exists for pre-commit/local installs —
+there is still no PyPI package (see the anti-impersonation
+note above).
+
+## Use it in CI
+
+GitHub Action (composite, no Marketplace listing yet — pin
+by tag or SHA):
+
+```yaml
+- uses: nowpa/triggerkiln@v0.2.6
+  with:
+    path: skills/my-skill
+    strict: "true"
+    # python-executable: python3   # default
+# outputs: errors, warnings, exit-code
+```
+
+pre-commit (`.pre-commit-config.yaml`):
+
+```yaml
+- repo: https://github.com/nowpa/triggerkiln
+  rev: v0.2.6
+  hooks:
+    - id: triggerkiln
+      args: [skills/my-skill]
+```
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 100 tests
+python3 -m unittest discover -s tests   # 103 tests
 ```
 
 ## License
@@ -466,7 +539,8 @@ changes: [CHANGELOG.md](CHANGELOG.md);
 [security.txt](.well-known/security.txt) (repo copy; the
 reporting channel is SECURITY.md). Label definitions live in
 `.github/labels.yml` (sync to the remote is a maintainer step);
-OpenSSF Scorecard runs from `.github/workflows/scorecard.yml`
-on pushes to `main`, on a weekly schedule, and on
-branch-protection-rule changes — no score is claimed until
-its first published run.
+An OpenSSF Scorecard workflow is prepared at
+`.github/workflows/scorecard.yml` (pushes to `main`, weekly,
+branch-protection-rule changes); it has not run yet — the
+`ossf/scorecard-action` allowlist decision is pending — so
+no score is claimed until its first published run.

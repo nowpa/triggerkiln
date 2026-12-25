@@ -38,7 +38,40 @@ jobs:
         run: python3 triggerkiln.py lint examples/good-skill
       - name: Dogfood — lint the bundled skill
         run: python3 triggerkiln.py lint skills/trigger-kiln --strict
+      - name: Bundled copy must be byte-identical
+        run: >-
+          python3 -c "import pathlib, sys;
+          a = pathlib.Path('triggerkiln.py').read_bytes();
+          b = pathlib.Path('skills/trigger-kiln/scripts/triggerkiln.py').read_bytes();
+          sys.exit(0 if a == b else 1)"
+      - name: Performance budget — dogfood lint under 10s
+        run: >-
+          python3 -c "import subprocess, sys, time;
+          t = time.time();
+          r = subprocess.run([sys.executable, 'triggerkiln.py', 'lint',
+          'skills/trigger-kiln', '--strict']);
+          elapsed = time.time() - t;
+          print(f'dogfood lint {elapsed:.2f}s (budget 10s)');
+          sys.exit(0 if r.returncode == 0 and elapsed < 10 else 1)"
       - name: Init smoke test
-        run: python3 triggerkiln.py init smoke-skill --dir ${{ runner.temp }}
+        run: python3 triggerkiln.py init smoke-skill --dir "${{ runner.temp }}"
       - name: Init skeleton must lint without errors
-        run: python3 triggerkiln.py lint ${{ runner.temp }}/smoke-skill
+        run: python3 triggerkiln.py lint "${{ runner.temp }}/smoke-skill"
+      - name: Init skeleton has exactly 6 warnings
+        shell: bash
+        env:
+          INIT_LINT_JSON: ${{ runner.temp }}/init-lint.json
+          SMOKE_SKILL: ${{ runner.temp }}/smoke-skill
+        run: |
+          python3 triggerkiln.py lint \
+            "$SMOKE_SKILL" --format json \
+            > "$INIT_LINT_JSON"
+          python3 - <<'PY'
+          import json
+          import os
+          with open(os.environ["INIT_LINT_JSON"],
+                    encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert payload["errors"] == 0, payload
+          assert payload["warnings"] == 6, payload
+          PY

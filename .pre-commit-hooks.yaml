@@ -1,0 +1,7 @@
+- id: triggerkiln
+  name: TriggerKiln skill lint
+  description: Lint agent skill folders (SKILL.md) for trigger, link, script, placeholder, and grant problems. Pass the skill path via args.
+  entry: triggerkiln lint
+  language: python
+  pass_filenames: false
+  always_run: true

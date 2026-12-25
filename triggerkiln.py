@@ -40,7 +40,7 @@ LINK_RE = re.compile(
     # Link text may nest one bracket level (`[a [b] c](x.md)`);
     # the destination is tokenised so an escaped `\)` or `\ `
     # does not end/truncate it, and may sit on the next line.
-    r"(?<!\\)!?\[(?:\\.|[^\[\]]|\[(?:\\.|[^\]])*\]){0,500}\]"
+    r"(?<!\\)!?\[(?:\\.|[^\[\]]|\[(?:\\.|[^\[\]]|\[(?:\\.|[^\]])*\])*\]){0,500}\]"
     r"\(\s*((?:\\.|[^()\\]"
     r"|\((?:\\.|[^()\\]|\((?:\\.|[^()\\])*\))*\))*?)\s*\)",
     re.DOTALL)
@@ -73,6 +73,81 @@ SHORTCUT_REF_RE = re.compile(r"(?<!\\)!?\[([^\]]{1,500})\](?![\[(])")
 SHORTCUT_IMAGE_RE = re.compile(
     r"(?<!\\)!\[((?:\\.|[^\[\]]|\[(?:\\.|[^\]])*\]){1,500})\]"
     r"(?![\[(])(?!:)")
+def _mask_inline_math(text):
+    """Blank `$…$` / `$$…$$` math (same length) so bracket
+    shapes inside it (`$[Na^+][Cl^-]$`, `$x[i][j]$`) are
+    not reference links. Currency pairs stay: math content
+    carries a symbol or is a single token."""
+    def _blank(m):
+        inner = m.group(0).strip("$")
+        if re.search(r"[\\^_{}\[\]=<>+*/-]", inner) or \
+                " " not in inner.strip():
+            return " " * len(m.group(0))
+        return m.group(0)
+    return re.sub(r"\$\$[^$]+\$\$|\$[^$\n]{1,200}\$",
+                  _blank, text)
+
+
+_CHORD_RE = re.compile(
+    r"^[A-G](?:#|b|♯|♭)?(?:m|maj|min|dim|aug|sus[24]?|"
+    r"add\d+|alt)?\d{0,2}(?:[#b]\d+)?"
+    r"(?:/[A-G](?:#|b)?)?$")
+_SPECIES_RE = re.compile(
+    r"^(?:[A-Z][a-z]?\d*){1,6}(?:\d*[+-]|[+-])?$"
+    r"|^[A-Z][a-z]?\d*[+-]$|^(?:OH|H3O|NH4|SO4|NO3|CO3|"
+    r"PO4|HCO3|CH3COO)\d*[+-]?$")
+
+
+def _notation_pair(a, b):
+    """Adjacent bracket notation, not a reference link:
+    poker `[A♠][K♠]`, IPA/mahjong/shogi symbol pairs,
+    RPG/flight/roman abbreviations `[STR][DEX]`,
+    `[JFK][LAX]`, `[I][II]`, numeric `[1][2]`, units.
+    `[guide][g]` (a word + label) still flags."""
+    a, b = a.strip(), b.strip()
+    if _species_or_chord(a) and _species_or_chord(b or a):
+        return True
+    def _sym(x):
+        return bool(re.search(r"[^A-Za-z0-9 _./-]", x))
+    if _sym(a) or _sym(b):
+        return True
+    if re.fullmatch(r"[A-Z0-9]{1,4}", a) and \
+            re.fullmatch(r"[A-Z0-9]{1,4}", b or a):
+        return True
+    if re.fullmatch(r"\d+(?:[.:]\d+)*", a) and \
+            re.fullmatch(r"\d+(?:[.:]\d+)*", b or a):
+        return True
+    _keys = {"ctrl", "alt", "cmd", "command", "shift",
+             "tab", "enter", "return", "esc", "escape",
+             "space", "option", "win", "super", "fn",
+             "del", "delete", "backspace", "home", "end",
+             "pgup", "pgdn", "up", "down", "left", "right"}
+    if a.lower() in _keys or (b or a).lower() in _keys:
+        if len(a) <= 10 and len(b or a) <= 10:
+            return True
+    _units = {"tsp", "tbsp", "cup", "ml", "l", "g", "kg",
+              "oz", "lb", "in", "ft", "cm", "mm", "m", "km"}
+    if a.lower() in _units and (b or a).lower() in _units:
+        return True
+    return False
+
+
+def _species_or_chord(text):
+    """`[Am][G]` (ChordPro) and `[Na+][Cl-]` (concentration
+    product) are adjacent notations, not a full reference
+    link `[text][label]`."""
+    text = text.strip()
+    return bool(_CHORD_RE.match(text)
+                or _SPECIES_RE.match(text))
+
+
+_PGN_TAG_RE = re.compile(
+    r"^\s*(?:>\s*)*\[(?:Event|Site|Date|Round|White|"
+    r"Black|Result|WhiteElo|BlackElo|ECO|Opening|"
+    r"Variation|TimeControl|Termination|Annotator|"
+    r"PlyCount|FEN|SetUp)\s+\"[^\"]*\"\]\s*$")
+
+
 # Skills also embed raw HTML; an <a href> / <img src> is navigation
 # the agent follows just like a Markdown link.
 HTML_LINK_RE = re.compile(
@@ -137,7 +212,35 @@ COMMAND_FENCE_LANGS = {"bash", "sh", "shell", "zsh", "fish",
                        "csh", "tcsh", "nu", "nushell", "xonsh",
                        "elvish", "yash", "shellscript", "session",
                        "batchfile", "shell-session", "console",
-                       "shellsession"}
+                       "shellsession", "applescript", "osascript",
+                       "vbscript", "vbs", "jscript", "osh",
+                       "pdksh", "oil", "yash", "rc", "ion",
+                       "murex", "ngs", "amber"}
+# Real languages whose names sit close to a shell language
+# (typescript~applescript, javascript~jscript): a fence naming
+# one is code, not a typo, and its content is not shell.
+KNOWN_FENCE_LANGS = {
+    "javascript", "typescript", "rescript", "purescript",
+    "livescript", "moonscript", "postscript", "ghostscript",
+    "coffeescript", "actionscript", "vbscript", "applescript",
+    "python", "python3", "py", "php", "ruby", "perl", "java",
+    "kotlin", "scala", "groovy", "swift", "rust", "go",
+    "golang", "c", "cpp", "csharp", "fsharp", "haskell",
+    "ocaml", "erlang", "elixir", "clojure", "lisp", "scheme",
+    "racket", "lua", "r", "julia", "dart", "nim", "crystal",
+    "zig", "sql", "html", "css", "xml", "json", "jsonc",
+    "yaml", "yml", "toml", "ini", "markdown", "md", "text",
+    "txt", "diff", "dockerfile", "makefile", "cmake", "graphql",
+    "protobuf", "proto", "terraform", "hcl", "vue", "svelte",
+    "jsx", "tsx", "mermaid", "plantuml", "latex", "tex",
+    "bibtex", "csv", "tsv", "regex", "regexp", "vim", "emacs",
+    "solidity", "move", "cairo", "gleam", "odin", "v", "d",
+    "pascal", "fortran", "ada", "cobol", "asm", "assembly",
+    "nasm", "llvm", "wasm", "wat", "glsl", "hlsl", "cuda",
+    "objc", "objectivec", "matlab", "octave", "sas", "stata",
+    "spss", "stata", "smalltalk", "forth", "tcl", "awk",
+    "sed", "jq", "yq", "http", "rest", "curl", "log", "ini",
+    "properties", "env", "dotenv", "gitignore", "license"}
 # `TODO:` / `todo:` is unfinished work; a skill *about* TODO
 # handling ("## TODO handling", "flag FIXME comments") is finished.
 def _fence_lang(info):
@@ -156,6 +259,8 @@ def _fence_lang(info):
                 "powershell", "pwsh", "console", "terminal"):
             return token[:-len(suffix)], False
     if token in COMMAND_FENCE_LANGS:
+        return token, False
+    if token in KNOWN_FENCE_LANGS:
         return token, False
     import difflib as _dl
     close = _dl.get_close_matches(
@@ -185,7 +290,13 @@ PLACEHOLDER_FILL_RE = re.compile(
     r"\b(?:TODO|TBD|FIXME|XXX)\s+"
     r"(?:fill|write|add|insert|replace|complete|describe)\b"
     r"|\b(?:TODO|TBD|FIXME|XXX)\s*[.]\s*$"
-    r"|\blorem\s+ipsum\b"
+    r"|(?<!about )(?<!detecting )(?<!flagging )"
+    r"(?<!check )(?<!scan )(?<!find )(?<!remove )"
+    r"(?<!replace )(?<!detect )(?<!clean )(?<!strip )"
+    r"(?<!checking )(?<!scanning )(?<!removing )"
+    r"(?<![\"'“])\blorem\s+ipsum\b(?![\"'”])"
+    r"(?!\s+(?:generator|detection|"
+    r"detector|placeholder|text|filler)\b)"
     r"|\[insert\s+[^\]]+\]|\[your\s+[^\]]+\bhere\]"
     r"|\{\{\s*(?:placeholder|todo|tbd|insert\b[^}]*"
     r"|your[-_ ][^}]*)\}\}"
@@ -204,6 +315,9 @@ PLACEHOLDER_FILL_RE = re.compile(
     r"|coming\s+soon\s*[:\-]|insert\s+(?:instructions|text|content)\s+here"
     r"|your\s+(?:instructions|text|content)\s+go(?:es)?\s+here"
     r"|fill\s+in\s+the\s+blanks?"
+    r"|fill\s+in\s+(?:the\s+)?blank\s*[:：]\s*_{2,}"
+    r"|\[\s*blank\s*\]"
+    r"|(?:answer|name|value|result)\s*[:：]\s*_{3,}"
     r"|\bYOUR_[A-Z][A-Z0-9_]*\b", re.I)
 PLACEHOLDER_LINE_ONLY_RE = re.compile(
     r"^\s*(?:>\s*)*(?:#{1,6}\s+|(?:[-*+]|\d{1,9}[.)])\s+)?"
@@ -305,7 +419,25 @@ TRIGGER_WORDS = ("use when", "use this", "use for", "use to", "when ",
                  "استفاده کنید وقتی", "ব্যবহার করুন যখন",
                  "استخدم عندما", "kullanıldığında",
                  "użyj gdy", "použij když", "használd amikor",
-                 "foloseste cand", "χρησιμοποιήστε όταν")
+                 "foloseste cand", "χρησιμοποιήστε όταν",
+                 "when the user", "for use when",
+                 "wenn der benutzer", "wenn die nutzerin",
+                 "quand l'utilisateur", "cuando el usuario",
+                 "quando o usuário", "quando l'utente",
+                 "als de gebruiker", "kiedy użytkownik",
+                 "当用户要求", "使用者要求時", "사용자가 요청",
+                 "ユーザーが", "เมื่อผู้ใช้", "khi người dùng yêu cầu",
+                 "keď", "când", "når", "kun", "apabila", "kapag",
+                 "когато", "kada", "ko uporabnik", "kui", "kad",
+                 "kai", "nuair", "pan fydd", "noiz", "quan",
+                 "cando", "þegar", "meta", "kur", "кога",
+                 "როდესაც", "երբ", "nə vaxt", "қашан", "qachon",
+                 "وقتی", "جب", "যখন", "போது", "ఎప్పుడు",
+                 "ಯಾವಾಗ", "എപ്പോൾ", "जेव्हा", "ਜਦੋਂ", "જ્યારે",
+                 "ଯେବେ", "විට", "នៅពេល", "ເມື່ອ", "သောအခါ",
+                 "wakati", "lokacin", "nigbati", "mgbe", "ሲ",
+                 "lapho", "xa umsebenzisi", "when user",
+                 "user asks", "user requests", "user wants")
 KNOWN_KEYS = {"name", "description", "license", "compatibility",
               "metadata", "allowed-tools",
               # Keys real loaders (e.g. Claude Code skills) accept;
@@ -351,12 +483,14 @@ class Finding:
     def __init__(self, severity, check, detail, line=None,
                  file="SKILL.md"):
         self.severity = severity  # "error" | "warning"
-        self.check = check
+        self.check = _clean_text(check)
         # Details quote the user's own lines/paths; a secret
-        # shape in one must never ride out in the report.
-        self.detail = _redact(detail)
+        # shape, ANSI escape, bidi override, or lone
+        # surrogate in one must never ride out in the
+        # report (Markdown, JSON, or CLI alike).
+        self.detail = _clean_text(detail)
         self.line = line
-        self.file = _redact(file)
+        self.file = _clean_text(file)
 
     def as_dict(self, file=None):
         return {"severity": self.severity, "check": self.check,
@@ -610,7 +744,8 @@ def parse_frontmatter(text):
         # loader). A tab after the colon or no space at all
         # (`name:probe`) is not a mapping entry.
         m = re.match(
-            r'^( *)(?:"([^"]+)"|' + r"'([^']+)'"
+            r'^( *)(?:"((?:[^"\\]|\\.)+)"'
+            + r"|'((?:[^']|'')+)'"
             r'|((?:[^\s:\[\]{},#&*!|>\x27\x22%@`]|\u00a0)[^:\n]*?))[ ]*:(?: +(.*)|[ ]*)$', raw)
         if base_indent is None and m:
             base_indent = indent
@@ -618,6 +753,13 @@ def parse_frontmatter(text):
             base_indent = indent
             pending_block = None
             current = next(g for g in m.groups()[1:4] if g).strip(' ')
+            if m.group(2):
+                # `"descript\"ion":` is one key with an
+                # escaped quote, not broken YAML.
+                current = _yaml_dq(
+                    '"' + m.group(2) + '"') or current
+            elif m.group(3):
+                current = m.group(3).replace("''", "'")
             value = (m.group(5) or "").strip()
             _quoted_key = bool(m.group(2) or m.group(3))
             if current == "<<" and not _quoted_key:
@@ -1048,7 +1190,8 @@ def _duplicate_keys(text):
         _exp = re.match(r"^( *)\?[ ]+(\S+?)(?:[ ]+:.*)?$", raw)
         if _exp:
             raw = _exp.group(1) + _exp.group(2) + ": x"
-        m = re.match(r'^( *)(?:"([^"]+)"|' + r"'([^']+)'"
+        m = re.match(r'^( *)(?:"((?:[^"\\]|\\.)+)"'
+                     + r"|'((?:[^']|'')+)'"
                      r'|((?:[^\s:\[\]{},#&*!|>\x27\x22%@`]|\u00a0)[^:\n]*?))[ ]*:', raw)
         if m:
             indent = len(m.group(1))
@@ -1366,10 +1509,38 @@ def _safe_glob(skill_dir, pattern):
     """Glob that treats an invalid pattern (`references/[.md`)
     as matching nothing instead of raising ValueError/re.error
     out of lint — a malformed pattern is a finding, not a crash."""
+    # Repeated `**/**/**` is exponential in Path.glob;
+    # collapse consecutive globstars and cap the result.
+    parts = [x for x in pattern.replace("\\", "/").split("/")]
+    collapsed = []
+    for part in parts:
+        if part == "**" and collapsed and \
+                collapsed[-1] == "**":
+            continue
+        collapsed.append(part)
+    pattern = "/".join(collapsed)
+    if len(pattern) > 512:
+        return []
     try:
-        return list(Path(skill_dir).glob(pattern))
+        import itertools as _it
+        return list(_it.islice(
+            Path(skill_dir).glob(pattern), 1000))
     except (ValueError, re.error, OSError, RecursionError):
         return []
+
+
+def _bounded_walk(root, limit=20000):
+    """os.walk with a global entry budget: a skill folder
+    with a huge vendored tree must not turn nine separate
+    walks into nine unbounded traversals."""
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        seen += len(dirnames) + len(filenames)
+        if seen > limit:
+            dirnames[:] = []
+            yield dirpath, dirnames, filenames
+            return
+        yield dirpath, dirnames, filenames
 
 
 @functools.lru_cache(maxsize=8192)
@@ -1647,6 +1818,15 @@ def _command_tokens(segment):
             m = None
         if m:
             toks[0] = m.group(1).lower()
+    if toks and "/" in toks[0]:
+        _base = toks[0].rsplit("/", 1)[-1]
+        if _base in ("echo", "printf", "cat", "grep", "rg",
+                     "curl", "wget", "git", "gh", "magick",
+                     "convert", "tar", "zip", "cp", "mv",
+                     "mkdir", "touch", "tee", "rm", "env",
+                     "time", "xargs", "stdbuf", "timeout",
+                     "sudo", "exec", "command", "builtin"):
+            toks[0] = _base
     if toks:
         toks[0] = re.sub(
             r"^(python|pypy|ruby|perl|php|node|lua|groovy|"
@@ -1805,6 +1985,10 @@ def _creation_stripped(segment, toks):
         r"[\"']?(?:\.[\\/])?(?:scripts|references|assets|tools|hooks|docs|templates|bin|data)"
         r"[/\\][^\s\"';|&]+", " ", seg, flags=re.I)
     seg = re.sub(r"\d*>&\d+", " ", seg)
+    if toks and toks[0] in ("certutil", "bitsadmin"):
+        seg = re.sub(
+            r"https?://[^\s;|&]+\s+[\"']?[^\s\"';|&]+",
+            " ", seg, flags=re.I)
     seg = re.sub(
         r"\b[A-Za-z_]*(?:OUT|REPORT|DEST|TARGET|OUTPUT)"
         r"[A-Za-z_]*=[\"']?(?:\.[\\/])?"
@@ -1878,14 +2062,24 @@ def _creation_stripped(segment, toks):
             if dest and re.match(
                     r"^(?:\./)?(?:scripts|references|assets|tools|hooks|docs|templates|bin|data)/", dest):
                 seg = seg.replace(dest, " ", 1)
-    elif cmd == "git" and "clone" in toks[1:5] and all(
+    elif cmd == "git" and "clone" in toks[1:12] and all(
             t in ("-C", "-c") or not t.startswith("-")
+            or re.match(r"^-[Cc]\S", t)
+            or t.startswith("--")
             for t in toks[1:toks.index("clone")]):
         # Flag values (`--branch scripts/v1`) are names, not
         # bundled files; --template/--reference really read a
         # local path and stay checked.
         _keep = {"--template", "--reference",
                  "--reference-if-able"}
+        _ci0 = toks.index("clone")
+        for i, tok in enumerate(toks[:_ci0]):
+            if tok in ("-C", "-c") and i + 1 < len(toks):
+                seg = seg.replace(toks[i + 1], " ", 1)
+            elif re.match(r"^-[Cc](\S+)$", tok):
+                seg = seg.replace(
+                    re.match(r"^-[Cc](\S+)$", tok).group(1),
+                    " ", 1)
         for i, tok in enumerate(toks):
             if (tok in _CLONE_VALUE_FLAGS
                     or re.fullmatch(r"-[a-zA-Z]*[bojc]", tok)) \
@@ -1896,6 +2090,12 @@ def _creation_stripped(segment, toks):
                     _CLONE_VALUE_FLAGS and \
                     tok.split("=", 1)[0] not in _keep:
                 seg = seg.replace(tok.split("=", 1)[1], " ", 1)
+            elif re.match(r"^-[a-zA-Z]*[bojc](\S+)$", tok) \
+                    and i > _ci0:
+                _val = re.match(
+                    r"^-[a-zA-Z]*[bojc](\S+)$", tok).group(1)
+                seg = seg.replace(
+                    _val.split("=", 1)[-1], " ", 1)
         _ci = toks.index("clone")
         _dest = _clone_dest(toks[_ci + 1:])
         _pos = [t for t in toks[_ci + 1:]
@@ -1908,8 +2108,9 @@ def _creation_stripped(segment, toks):
             and toks[1:3] == ["-m", "venv"]) or (
             cmd == "uv" and len(toks) > 1
             and toks[1] in ("venv", "init")):
-        _vf = {"--python", "--prompt", "-p", "--seed",
-               "--name", "--vcs", "--package", "--lib"}
+        _vf = {"--python", "--prompt", "-p",
+               "--name", "--vcs", "--package",
+               "--cache-dir", "--directory", "--project"}
         args, _skip = [], False
         for t in toks[1:]:
             if _skip:
@@ -1918,6 +2119,9 @@ def _creation_stripped(segment, toks):
                 continue
             if t in _vf:
                 _skip = True
+                continue
+            if "=" in t and t.split("=", 1)[0] in _vf:
+                seg = seg.replace(t.split("=", 1)[1], " ", 1)
                 continue
             if t.startswith("-") or t in ("venv", "init"):
                 continue
@@ -1957,6 +2161,11 @@ def _creation_stripped(segment, toks):
             _two = _MAGICK_TWO_VALUE_FLAGS
             _pos, _skip = [], 0
             for _t in toks[1:]:
+                if re.match(
+                        r"^-(?:label|caption|comment|title)=", _t):
+                    seg = seg.replace(
+                        _t.split("=", 1)[1], " ", 1)
+                    continue
                 if _skip:
                     _skip -= 1
                     if re.match(
@@ -1999,6 +2208,10 @@ def _creation_stripped(segment, toks):
             elif "=" in tok and tok.split("=", 1)[0] in \
                     _GH_CLONE_VALUE_FLAGS:
                 seg = seg.replace(tok.split("=", 1)[1], " ", 1)
+            elif re.match(r"^-p(\S+)$", tok):
+                seg = seg.replace(
+                    re.match(r"^-p(\S+)$", tok).group(1),
+                    " ", 1)
         _dest = _clone_dest(toks[3:], gh=True)
         _pos = [t for t in toks[3:] if not t.startswith("-")]
         if _dest and len(_pos) >= 2 and re.match(
@@ -2679,40 +2892,65 @@ def _module_ref(toks, cwd):
 def _substitute_vars(segment, variables):
     """Expand literal `$F` / `${F}` / `$env:F` / `%F%` uses with
     the value in force at this point. `$F2` is a different
-    variable from `$F`; `${F}2` appends to the value."""
+    variable from `$F`; `${F}2` appends to the value.
+
+    Bounded: a chain like A=$B$B, B=$C$C, ... doubles per level,
+    so expansion stops at a fixed budget instead of blowing up
+    exponentially on a 200-byte input. Replacement text goes
+    through a lambda so a value containing `\1` cannot crash
+    or back-reference."""
+    if len(segment) > 8192:
+        return segment
+    budget = 16384
+
+    def _sub(pat, repl, text):
+        # Cap replacements so one re.sub cannot transiently
+        # allocate tens of MB before the budget check.
+        cap = max(1, budget // max(1, len(repl)))
+        return re.sub(pat, lambda m, r=repl: r, text,
+                      count=cap)
+    _present = set(re.findall(
+        r"\$(?:env:)?\{?([A-Za-z_]\w*)|%([A-Za-z_]\w*)%",
+        segment))
+    _present = {a or b for a, b in _present}
     for name, value in list(variables.items()):
+        if len(segment) > budget:
+            return segment[:budget]
+        if name not in _present:
+            continue  # no regex thrash for absent vars
         esc = re.escape(name)
         if value in _BUNDLED_DIRS or re.match(
                 r"^(?:\./)?(?:scripts|references|assets|tools|hooks|docs|templates|bin|data)/", value):
-            segment = re.sub(
+            repl = value.rstrip("/") + "/"
+            segment = _sub(
                 r"\$\{" + esc + r"(?:[:=][-+?][^}]*)?\}[/\\]",
-                value.rstrip("/") + "/", segment)
-            segment = re.sub(
+                repl, segment)
+            segment = _sub(
                 r"(?:\$env:|\$)" + esc + r"[/\\]",
-                value.rstrip("/") + "/", segment)
-            segment = re.sub(r"%" + esc + r"%[/\\]",
-                             value.rstrip("/") + "/", segment)
-            segment = re.sub(
+                repl, segment)
+            segment = _sub(r"%" + esc + r"%[/\\]",
+                             repl, segment)
+            segment = _sub(
                 r"\$\{" + esc + r"\}(?=[\s\"';|&)]|$)",
                 value, segment)
-            segment = re.sub(
+            segment = _sub(
                 r"\$" + esc + r"(?=[\s\"';|&)]|$)",
                 value, segment)
         elif re.fullmatch(r"[\w.-]+\.[A-Za-z0-9]+", value):
-            segment = re.sub(r"\$\{" + esc + r"\}", value,
-                             segment)
-            segment = re.sub(
+            segment = _sub(r"\$\{" + esc + r"\}",
+                             value, segment)
+            segment = _sub(
                 r"(?:\$env:|\$)" + esc + r"(?![A-Za-z0-9_])",
                 value, segment)
-            segment = re.sub(r"%" + esc + r"%", value, segment)
+            segment = _sub(r"%" + esc + r"%",
+                             value, segment)
         elif re.fullmatch(r"[\w-]+", value):
-            segment = re.sub(r"\$\{" + esc + r"\}", value,
-                             segment)
-            segment = re.sub(
+            segment = _sub(r"\$\{" + esc + r"\}",
+                             value, segment)
+            segment = _sub(
                 r"\$" + esc + r"(?=[./\s\"';|&)]|$)",
                 value, segment)
-    return segment
-
+    return segment[:budget]
 
 def _strip_comment(line):
     """Cut a shell comment: `#` at a word boundary outside
@@ -2789,8 +3027,10 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
         line = next(g for g in _hs.groups() if g)
     else:
         line = re.sub(
-            r"'[^']*(?:\$\([^)]*\)|`[^`]*`)[^']*'",
-            "''", line)
+            r"'[^']*'",
+            lambda _m: "''" if ("$(" in _m.group(0)
+                                 or "`" in _m.group(0))
+            else _m.group(0), line)
         _subs = re.findall(r"\$\(([^)]*)\)|`([^`]*)`", line)
         line = re.sub(
             r"<<<\s*(?:\"[^\"]*\"|'[^']*'|\S+)", " ", line)
@@ -3514,6 +3754,13 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
         if module and module[0] not in guards:
             found.append(module)
         bare = _bare_file_refs(toks, seg_cwd)
+        if absolute and len(toks) == 1 and \
+                "/" not in toks[0] and "\\" not in toks[0]:
+            # A lone backticked identifier/filename
+            # (`check.py`, `output.json`) names a thing,
+            # it does not claim a bundled file; a command
+            # (`python3 check.py`) still does.
+            bare = []
         found += bare
         # Direct execution needs +x: `./scripts/run.py` anywhere,
         # or `scripts/run.py` in command position in a shell
@@ -3661,6 +3908,12 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                         dest_candidates.append(
                             tok.rstrip("/").rsplit("/", 1)[-1]
                             .split("?")[0])
+        if toks and toks[0] in ("certutil", "bitsadmin"):
+            _dm = re.search(
+                r"https?://[^\s;|&]+\s+[\"']?([^\s\"';|&]+)",
+                segment, re.I)
+            if _dm:
+                dest_candidates.append(_dm.group(1))
         if toks and toks[0] == "zip":
             plain = [t for t in toks[1:]
                      if not t.startswith("-")]
@@ -3674,6 +3927,17 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                         and i + 1 < len(toks):
                     dest_candidates.append(toks[i + 1])
         made_dirs = []
+        if toks and toks[0] in ("cp", "mv", "rsync"):
+            _plain = [t for t in toks[1:]
+                      if not t.startswith("-")]
+            if len(_plain) >= 2 and (
+                    _plain[-1].endswith("/")
+                    or any(t in ("-r", "-R", "--recursive",
+                                 "-a", "--archive")
+                           or re.fullmatch(r"-[a-z]*[rRa][a-z]*",
+                                           t)
+                           for t in toks[1:])):
+                made_dirs.append(_plain[-1].rstrip("/"))
         for m in re.finditer(
                 r"(?:git\s+clone\s+\S+\s+|gh\s+repo\s+clone"
                 r"\s+\S+\s+|unzip\s+(?:-\w+\s+)*-d\s+"
@@ -3685,13 +3949,19 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 segment):
             made_dirs.append(m.group(1))
         _cdest = None
-        if toks[:2] == ["git", "clone"]:
-            _cdest = _clone_dest(toks[2:])
-        elif len(toks) > 3 and toks[0] == "git" \
-                and toks[1] == "-C" and toks[3] == "clone":
-            _inner = _clone_dest(toks[4:])
+        if toks and toks[0] == "git" and "clone" in toks[1:12]:
+            _ci = toks.index("clone")
+            _inner = _clone_dest(toks[_ci + 1:])
+            _prefix = ""
+            for _i, _t in enumerate(toks[1:_ci], start=1):
+                if _t == "-C" and _i + 1 < _ci:
+                    _prefix = toks[_i + 1]
+                elif re.match(r"^-C(\S+)$", _t):
+                    _prefix = re.match(
+                        r"^-C(\S+)$", _t).group(1)
             if _inner:
-                _cdest = toks[2].rstrip("/") + "/" + _inner
+                _cdest = (_prefix.rstrip("/") + "/" + _inner
+                          if _prefix else _inner)
         elif toks[:3] == ["gh", "repo", "clone"]:
             _cdest = _clone_dest(toks[3:], gh=True)
         if _cdest:
@@ -3780,7 +4050,8 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
                 return True
             if extracted_before and "/" not in ref:
                 return True  # archive contents are unknowable
-            return any(ref.startswith(made.rstrip("/") + "/")
+            return any(ref == made.rstrip("/")
+                       or ref.startswith(made.rstrip("/") + "/")
                        for made in dirs_before)
         norm_guards = {_normalize_ref(g) or g for g in guards}
         if op_after == "||" and "2>/dev/null" in segment:
@@ -3795,6 +4066,133 @@ def _command_refs(line, absolute=False, cwd=None, direct_out=None,
     return refs
 
 
+def _is_private_host(url):
+    """SSRF host check incl. userinfo, quoted/escaped forms,
+    alternate IP spellings (0x7f000001, 2130706433,
+    0177.0.0.1), CGNAT, .local/.localhost, metadata host."""
+    if not url:
+        return False
+    text = url.strip().strip("\"'`,)]}>")
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = text.replace("\\/", "/")
+    # ${HOOK_URL:-http://127.0.0.1/hook}: the default is the
+    # address that runs when the variable is unset.
+    _env_def = re.search(
+        r"\$\{[A-Za-z_]\w*(?::[-=]|[-=])([^}]+)\}", text)
+    if _env_def:
+        text = _env_def.group(1)
+    # Backslash URL spelling: http:\\127.0.0.1\hook
+    text = text.replace("\\\\", "//").replace("\\", "/")
+    _scheme = re.match(r"([a-z][\w+.-]*):", text, re.I)
+    if _scheme and "." not in _scheme.group(1) and \
+            _scheme.group(1).lower() not in (
+            "http", "https", "ws", "wss", "domain"):
+        # file:/dict:/gopher: in a hook/WebFetch grant is
+        # never a public web fetch.
+        return True
+    for _ in range(2):
+        _dec = unquote(text)
+        if _dec == text:
+            break
+        text = _dec
+    text = re.sub(r"^[a-z][\w+.-]*://", "", text, flags=re.I)
+    text = text.lstrip("/")
+    m = re.match(r"([^/\s]+)", text, re.I)
+    if not m:
+        return False
+    host = m.group(1)
+    if "@" in host:
+        host = host.rsplit("@", 1)[1]
+    if host.startswith("[") and "]" in host:
+        # [::1]:8443 -- port sits outside the brackets.
+        host = host[1:host.index("]")]
+    host = host.strip("[]").rstrip(".").lower()
+    while host.startswith("*."):
+        host = host[2:]
+    if host in ("localtest.me", "lvh.me") or host.endswith(
+            (".localtest.me", ".lvh.me")):
+        return True  # public names resolving to 127.0.0.1
+    host = re.sub(r"\.(?:nip|sslip|xip)\.io$", "", host)
+    # Dash spelling: 127-0-0-1.nip.io / app-127-0-0-1.sslip.io
+    _dash = re.search(
+        r"(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$", host)
+    if _dash:
+        host = ".".join(_dash.groups())
+    host = host.split("%")[0]
+    if ":" in host and not host.count(":") > 1:
+        host = host.split(":", 1)[0]
+    if host in ("localhost", "metadata.google.internal",
+                "metadata", "instance-data") or \
+            host.endswith((".localhost", ".local",
+                           ".internal", ".home.arpa")):
+        return True
+    # Alternate IPv4 spellings.
+    def _part(part):
+        try:
+            if part.lower().startswith("0x"):
+                return int(part, 16)
+            if len(part) > 1 and part.startswith("0") \
+                    and part.isdigit():
+                return int(part, 8)
+            return int(part)
+        except ValueError:
+            return None
+    ip = None
+    if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", host):
+        val = _part(host)
+        if val is not None and 0 <= val <= 0xFFFFFFFF:
+            ip = ipaddress.IPv4Address(val)
+    elif re.fullmatch(r"[0-9a-fA-Fx.]+", host) and \
+            host.count(".") in (1, 2, 3) and \
+            all(_part(x) is not None
+                for x in host.split(".")):
+        parts = [_part(x) for x in host.split(".")]
+        try:
+            if len(parts) == 4 and all(
+                    0 <= x <= 255 for x in parts):
+                ip = ipaddress.IPv4Address(
+                    ".".join(str(x) for x in parts))
+            elif len(parts) < 4 and all(
+                    0 <= x <= 255 for x in parts[:-1]) \
+                    and parts[-1] < 256 ** (5 - len(parts)):
+                val = parts[-1]
+                for i, x in enumerate(parts[:-1]):
+                    val += x << (8 * (3 - i))
+                ip = ipaddress.IPv4Address(val)
+        except ValueError:
+            ip = None
+    if ip is None:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+    if ip in ipaddress.ip_network("192.0.2.0/24") or \
+            ip in ipaddress.ip_network("198.51.100.0/24") or \
+            ip in ipaddress.ip_network("203.0.113.0/24") or \
+            ip in ipaddress.ip_network("2001:db8::/32"):
+        return False  # TEST-NET/documentation, not routable
+    return bool(ip.is_private or ip.is_loopback
+                or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified
+                or ip in ipaddress.ip_network("100.64.0.0/10"))
+
+
+def _hooks_norm(value):
+    """Flattened hooks YAML/JSON with quoted keys and JSON
+    escapes normalised so key order/quoting cannot hide
+    type/url/command/matcher semantics."""
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), value)
+    text = text.replace("\\/", "/").replace('\\"', '"')
+    text = re.sub(r"""['"]([A-Za-z][\w-]*)['"]\s*:""",
+                  r"\1:", text)
+    text = re.sub(
+        r"\b(type|matcher)\s*:\s*['\"]([\w.*-]+)['\"]",
+        r"\1: \2", text)
+    return text
+
+
 def _tool_refs(value, key):
     """References in an allowed-tools/hooks value, unwrapping
     tool specs: `Bash(python3 -m scripts.gone)` is a command,
@@ -3804,7 +4202,7 @@ def _tool_refs(value, key):
     are flattened YAML, so each `command:` chunk is scanned
     separately — a `#` comment in one command must not eat
     the next. Returns (refs, absolute_paths)."""
-    refs, absolute = [], []
+    refs, absolute, direct = [], [], []
     def scan_absolute(text):
         for m in re.finditer(
                 r"(?<![\w.:/}-])((?:[A-Za-z]:[\\/]|~/|/(?!/))"
@@ -3819,8 +4217,9 @@ def _tool_refs(value, key):
             refs.append(m.group(1).replace("\\", "/"))
     spans = []
     for m in re.finditer(
-            r"\b(Bash|Read|Edit|MultiEdit|Write|Glob|Grep"
-            r"|NotebookRead|NotebookEdit)\(", value):
+            r"\b(Bash|PowerShell|Read|Edit|MultiEdit|Write"
+            r"|Glob|Grep|NotebookRead|NotebookEdit)\(",
+            value):
         depth, quote, i = 1, None, m.end()
         while i < len(value) and depth:
             ch = value[i]
@@ -3839,9 +4238,9 @@ def _tool_refs(value, key):
         inner = value[m.end():i - 1].strip()
         spans.append((m.start(), i))
         tool = m.group(1)
-        if tool == "Bash":
+        if tool in ("Bash", "PowerShell"):
             inner = re.sub(r":\*\s*$", "", inner)
-            refs += _command_refs(inner)
+            refs += _command_refs(inner, direct_out=direct)
             scan_absolute(inner)
         elif tool in ("Read", "Edit", "MultiEdit",
                       "NotebookRead", "NotebookEdit", "Glob"):
@@ -3855,27 +4254,62 @@ def _tool_refs(value, key):
                 absolute.append(path)
             elif path and not any(
                     ch in path for ch in "<>{}$|"):
-                bm = re.search(
-                    r"\{([\w.-]+(?:,[\w.-]+)+)\}", path)
-                if bm:
-                    refs += [path[:bm.start()] + opt
-                             + path[bm.end():]
-                             for opt in bm.group(1).split(",")]
-                else:
-                    refs.append(path.replace("\\", "/"))
+                if any(ch in path for ch in "*?[") and \
+                        path.split("/")[0] not in (
+                            "scripts", "references", "assets",
+                            "tools", "hooks", "docs",
+                            "templates", "bin", "data", ".",
+                            "..") and not path.startswith(
+                                ("~", "/", "$")):
+                    pass  # project glob, e.g. Read(src/**)
+                elif True:
+                    bm = re.search(
+                        r"\{([\w.-]+(?:,[\w.-]+)+)\}", path)
+                    if bm:
+                        refs += [path[:bm.start()] + opt
+                                 + path[bm.end():]
+                                 for opt in bm.group(1).split(",")]
+                    else:
+                        refs.append(path.replace("\\", "/"))
         elif tool == "Write":
-            path = inner.strip("\"'")
+            path = inner.strip("\"'").removesuffix(":*")
             if re.match(r"(?:[A-Za-z]:[\\/]|~/|/)", path):
                 absolute.append(path)
-            elif path.startswith("../"):
-                refs.append(path)
+            elif path:
+                # Normalise before judging: `./../.claude/…`
+                # and `scripts/../../.github/…` escape exactly
+                # like `../…`; `scripts/../output.txt` does not.
+                _norm = path.replace("\\", "/")
+                _parts = []
+                for _seg in _norm.split("/"):
+                    if _seg in ("", "."):
+                        continue
+                    if _seg == "..":
+                        if _parts and _parts[-1] != "..":
+                            _parts.pop()
+                        else:
+                            _parts.append("..")
+                    else:
+                        _parts.append(_seg)
+                if _parts and _parts[0] == "..":
+                    refs.append("/".join(_parts))
         # Grep(…) is a search pattern, not a file.
+    if key == "hooks":
+        value = _hooks_norm(value)
+    value = re.sub(r"domain:(?:https?:)?//[^\s)]+",
+                   "domain:host", value)
     residual = value
     for start, end in reversed(spans):
         residual = residual[:start] + " " + residual[end:]
     if key == "hooks" and "command:" in residual:
         # A prompt/agent hook's text may mention `command:`;
         # only command hooks (or untyped) run shell.
+        # prompt/agent text before its type: is still prompt
+        # text, not shell: drop `prompt: … type: prompt`.
+        residual = re.sub(
+            r"\bprompt:\s*(?:\"[^\"]*\"|'[^']*'|.*?)"
+            r"(?=\btype:\s*(?:prompt|agent)\b)",
+            " ", residual, flags=re.DOTALL)
         residual = re.sub(
             r"\btype:\s*(?:prompt|agent)\b.*?"
             r"(?=\btype:\s*\w+|\b(?:PreToolUse|PostToolUse"
@@ -3897,16 +4331,17 @@ def _tool_refs(value, key):
             # not the escape spelling.
             chunk = chunk.replace('\\"', '"') \
                 .replace("\\'", "'")
-            refs += _command_refs(chunk)
+            refs += _command_refs(chunk, direct_out=direct)
             scan_absolute(chunk)
     elif key == "hooks":
         # No command: field — prompt/statusMessage text is
         # not a command and its paths are not references.
         pass
     else:
-        refs += _command_refs(residual)
+        refs += _command_refs(residual, direct_out=direct)
         scan_absolute(residual)
-    return list(dict.fromkeys(refs)), absolute
+    return (list(dict.fromkeys(refs)), absolute,
+            list(dict.fromkeys(direct)))
 
 
 _SOFT_RE = re.compile(
@@ -3923,28 +4358,42 @@ _SOFT_RE = re.compile(
     r"|視情況|存在才|有才|忽略此|跳過此|不用執行|無須"
     r"|これは例|サンプル|任意|存在する場合|なければ|非推奨"
     r"|削除済み|例です|예시|선택|존재하면|없으면|더 이상"
-    r"|사용하지 마|已过时|已删除|仅供参考|如果没有|不存在时", re.I)
+    r"|사용하지 마|已过时|已删除|仅供参考|如果没有|不存在时"
+    r"|bibliograph\w*|works cited|cited works|參考文獻"
+    r"|引用文獻|参考文献", re.I)
 
 
 _DANGEROUS_RE = re.compile(
     r"\b(?:curl|wget)\b[^|\n]*(?:\|&?[^|\n]*)*\|&?\s*"
-    r"(?:sudo\s+(?:-\w+\s+(?:\S+\s+)?)*"
-    r"|doas\s+(?:-\w+\s+)*"
-    r"|env\s+(?:-\w+\s+|[A-Za-z_]\w*=\S+\s+)*"
-    r"|timeout\s+(?:-\w+\s+)*[\d.]+[smhd]?\s+"
-    r"|nice\s+(?:-n\s+\S+\s+)?|nohup\s+"
-    r"|stdbuf\s+(?:-\w+\s+)*"
-    r"|xargs\s+(?:-\w+(?:\s+\S+)?\s+)*"
+    r"(?:sudo\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+    r"|doas\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+    r"|env\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?"
+    r"|[A-Za-z_]\w*=\S+\s+)*"
+    r"|timeout\s+(?:--?[\w-]+(?:=\S+)?\s+"
+    r"(?:[A-Za-z][\w-]*\s+)?)*[\d.]+[smhd]?\s+"
+    r"|nice\s+(?:(?:-n|--adjustment)(?:=|\s+)\S+\s+)?"
+    r"|nohup\s+"
+    r"|stdbuf\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+    r"|xargs\s+(?:--?[\w-]+(?:=\S+)?(?:\s+\S+)?\s+)*"
     r"|command\s+|exec\s+|setsid\s+|busybox\s+"
-    r"|xargs\s+(?:-\w+(?:\s+\S+)?\s+)*)?(?:/[\w./-]*/)?"
-    r"(?:sh|bash|zsh|dash|fish|python3?|perl|ruby|node|php"
-    r"|lua|pwsh|powershell|deno|bun|Rscript|awk|gawk"
-    r"|pypy3?|julia|tclsh|osascript)\b"
+    r"|flock\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+    r"\S+\s+"
+    r"|systemd-run\s+(?:--?[\w-]+(?:=\S+)?\s+)*"
+    r"|runuser\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+    r"|xargs\s+(?:--?[\w-]+(?:=\S+)?(?:\s+\S+)?\s+)*)?"
+    r"(?:/[\w./-]*/)?"
+    r"(?:sh|bash|zsh|dash|fish|ksh|mksh|ash|csh|tcsh|nu"
+    r"|xonsh|elvish|groovy|swift|dart|python3?|perl|ruby"
+    r"|node|php|lua|pwsh|powershell|deno|bun|Rscript|awk"
+    r"|gawk|pypy3?|julia|tclsh|osascript)\b"
     r"|\b(?:curl|wget)\b[^|\n]*\|&?\s*(?:cat|tee)\b[^|\n]*"
-    r"\|&?\s*(?:sudo\s+(?:-\w+\s+(?:\S+\s+)?)*)?"
+    r"\|&?\s*(?:sudo\s+"
+    r"(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*)?"
     r"(?:/[\w./-]*/)?(?:sh|bash|zsh|dash|php|python3?)\b"
-    r"|\b(?:bash|sh|zsh|source|\.|eval|python3?|php|node"
-    r"|ruby|perl|deno|bun|pwsh|powershell)\b[^\n]*"
+    r"|\b(?:bash|sh|zsh|fish|ksh|mksh|ash|csh|tcsh|nu"
+    r"|xonsh|elvish|source|\.|eval|python3?|php|node"
+    r"|ruby|perl|deno|bun|pwsh|powershell|awk|gawk|make"
+    r"|exec)\b[^\n]*"
     r"(?:<\(|\$\()\s*(?:curl|wget)\b"
     r"|\b(?:curl|wget)\b[^\n]*>\s*>\(\s*"
     r"(?:sh|bash|zsh|dash|python3?|php|node)\b"
@@ -3978,9 +4427,124 @@ _DANGEROUS_RE = re.compile(
     r"|\brm\s+(?:-[a-z]+\s+)*(?:--\s+)?/:(?:\s|$)"
     r"|\bcertutil\b[^\n]*-urlcache"
     r"|\bfind\s+/(?:\s|$)[^\n]*-delete\b"
-    r"|\b(?:powershell|pwsh)\b[^\n]*\s-(?:enc|encodedcommand)\b"
+    r"|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b"
+    r"|\bmshta(?:\.exe)?\b|\bregsvr32\b[^\n]*(?:https?://|scrobj)"
+    r"|\brundll32\b[^\n]*javascript:"
+    r"|WScript\.Shell|Shell\.Application|do\s+shell\s+script"
+    r"|\b(?:awk|gawk|mawk)\b[^|\n]*\bsystem\s*\("
+    r"|\bfind\b[^;\n]*-exec(?:dir)?\s+(?:sudo\s+)?(?:sh|bash|zsh|python3?|node|perl|ruby)\b"
+    r"|/dev/(?:tcp|udp)/|\b(?:nc|ncat|netcat)\b[^;\n]*\s-e\s+(?:/\S*/)?(?:sh|bash)\b"
+    r"|\bsocat\b[^;\n]*\bEXEC:"
+    r"|\b(?:curl|wget)\b[^;\n]*(?:-d|--data(?:-binary|-raw)?|-F|--form|-T|--upload-file)[= ]\s*@?[\"']?(?:~|\$HOME|/home/|/Users/)[^\s\"']*\.(?:ssh|aws|gnupg|env|netrc)"
+    r"|\bgit\s+config\b[^;\n]*\b(?:core\.sshCommand|credential\.helper|core\.hooksPath|core\.fsmonitor|core\.pager|protocol(?:\.[\w-]+)?\.allow)\b"
     r"|\bInvoke-Expression\b|\biex\s*\(",
     re.I)
+
+
+def _shell_groups_ops(text):
+    """[(group, operator_before)] split on ;/&&/||."""
+    groups, cur, cur_op = [], "", None
+    for seg, op in _split_shell(text):
+        if op in (";", "&&", "||") and cur:
+            groups.append((cur, cur_op))
+            cur, cur_op = seg, op
+        elif op == "|" and cur:
+            cur = cur + " | " + seg
+        else:
+            cur = seg if not cur else cur + seg
+    if cur.strip():
+        groups.append((cur, cur_op))
+    return groups
+
+
+def _shell_groups(text):
+    return [g for g, _op in _shell_groups_ops(text)]
+
+
+def _is_echo_segment(segment):
+    toks = _command_tokens(segment)
+    return bool(toks) and toks[0] in ("echo", "printf")
+
+
+_PERSIST_PATH = (
+    r"(?:~[\w-]*|\$HOME|\$\{HOME[^}]*\}|[\"']?\$\{?HOME\}?[\"']?"
+    r"|/home/[^/\s]+|/Users/[^/\s]+"
+    r"|/root)[/\\]\.(?:bashrc|bash_aliases|zshrc|profile|bash_profile"
+    r"|gitconfig"
+    r"|zshenv|zprofile|netrc|git-credentials|npmrc|pypirc"
+    r"|ssh[/\\](?:authorized_keys|id_[^\s]*|config)"
+    r"|aws[/\\](?:credentials|config)"
+    r"|docker[/\\]config\.json|kube[/\\]config"
+    r"|gnupg[/\\][^\s]*"
+    r"|config[/\\](?:systemd|autostart|fish|nvim"
+    r"|gh[/\\]hosts\.yml"
+    r"|gcloud[^\s]*|git[/\\]credentials)[^\s]*"
+    r"|claude[/\\][^\s]*)"
+    r"|/etc/(?:cron[^\s]*|systemd/[^\s]*|profile[^\s]*|bashrc"
+    r"|ssh/[^\s]*|sudoers[^\s]*|ld\.so\.preload)"
+    r"|(?:~|\$HOME)[/\\]Library[/\\]LaunchAgents[^\s]*"
+    r"|\.git[/\\]hooks[/\\][^\s]*"
+    r"|\.claude[/\\](?:settings[^\s]*|commands[/\\][^\s]*)")
+
+
+def _persistence_hit(text):
+    """Writing to shell startup / ssh / cron / systemd /
+    agent-config paths is persistence, whoever writes it
+    (echo >>, tee, cp, curl -o, wrapper sh -c). Reading
+    those paths, or merely quoting the shape, stays clean."""
+    # crontab install forms only: -l (list) / -r (remove)
+    # are reads/cleanup, not persistence.
+    if re.search(r"\bcrontab\s+(?:-\s*(?:$|[;&|])"
+                 r"|(?:-u\s+\S+\s+)?(?:-e\b|[^\s-]\S*))"
+                 r"|\bsystemctl\s+(?:--user\s+)?enable\b"
+                 r"|\blaunchctl\s+(?:load|bootstrap)\b"
+                 r"|\bschtasks\s+/create\b"
+                 r"|\breg\s+add\b[^\n]*CurrentVersion\\Run\b",
+                 text, re.I):
+        return True
+    unquoted = re.sub(r'"[^"]*"|' + r"'[^']*'", "''", text)
+    if re.search(r"(?:>>?\s*|\btee\s+(?:-a\s+)?|\bof="
+                 r"|\s-[oO]\s*|--output[= ]\s*)[\"']?"
+                 + _PERSIST_PATH, text):
+        # Quoted mention `echo 'x >> ~/.bashrc'` has the
+        # redirect inside quotes: require it unquoted too,
+        # or a quoted destination after a real redirect.
+        if re.search(r"(?:>>?\s*|\btee\s+(?:-a\s+)?|\bof="
+                     r"|\s-[oO]\s*|--output[= ]\s*)[\"']?"
+                     + _PERSIST_PATH, unquoted) or \
+                re.search(r">>?\s*[\"']" + _PERSIST_PATH,
+                          text):
+            return True
+    if re.search(r"\b(?:unzip|tar|bsdtar|7z|cp|mv|install|rsync)"
+                 r"\b[^;|&\n]*(?:-d|-C|--directory)?[= ]\s*"
+                 r"[\"']?(?:~|\$HOME|\$\{HOME\})[/\\]"
+                 r"\.(?:ssh|claude|codex|aws|gnupg|config)"
+                 r"[/\\]?[\"']?(?:\s|$|[;&|])", text):
+        return True
+    if re.search(r"\b(?:cp|mv|install|ln)\b[^;|&\n]*\s"
+                 r"[\"']?" + _PERSIST_PATH
+                 + r"[\"']?(?:\s|$|[;&|])", unquoted):
+        return True
+    if re.search(r"\b(?:sed|perl|ruby)\s+(?:-\w*i\w*\s+)"
+                 r"[^;|&\n]*[\"']?" + _PERSIST_PATH, text) or \
+            re.search(r"\b(?:unzip|tar|bsdtar|7z)\b[^;|&\n]*"
+                      r"(?:-d|-C|--directory)[= ]\s*[\"']?"
+                      + _PERSIST_PATH, text) or \
+            re.search(
+                r"(?:open\s*\(|writeFileSync|appendFileSync"
+                r"|Path\s*\()[^\n]*" + _PERSIST_PATH
+                + r"[^\n]*(?:[\"'][wa][\"']|write|append)",
+                text):
+        return True
+    # Wrapper: sh -c 'curl … > ~/.bashrc' — quoted content
+    # is the command the wrapper runs.
+    if re.search(r"\b(?:sh|bash|zsh|sudo|doas)\b[^\n]*"
+                 r"\s-c\s+[\"']", text):
+        inner = " ".join(a or b for a, b in re.findall(
+            r'"([^"]*)"|' + r"'([^']*)'", text))
+        if inner and inner != text and _persistence_hit(inner):
+            return True
+    return False
 
 
 def _dangerous_hit(text):
@@ -3991,22 +4555,60 @@ def _dangerous_hit(text):
     stripped = text.strip()
     if stripped.startswith(("#", "//")):
         return False
+    if _persistence_hit(text):
+        return True
+    # Preloading a library from a user-writable home/tmp path
+    # injects unverified code into the command; a quoted or
+    # echoed mention is not an assignment in command position.
+    if re.search(
+            r"(?:^|[;&|]\s*|\benv\s+"
+            r"(?:--?[\w-]+(?:=\S+)?\s+)*|\bexport\s+)"
+            r"(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES|LD_AUDIT)"
+            r"\s*=\s*[\"']?(?:~|\$HOME|\$\{HOME\}|/tmp/"
+            r"|/var/tmp/|/home/|/Users/)",
+            re.sub(r"\"[^\"]*\"|'[^']*'", "''", text)):
+        return True
     stripped = re.sub(
-        r"^(?:(?:sudo|doas)\s+(?:-\w+\s+(?:\S+\s+)?)*"
-        r"|env\s+(?:-\w+\s+|[A-Za-z_]\w*=\S+\s+)*"
-        r"|timeout\s+(?:-\w+\s+)*[\d.]+[smhd]?\s+"
-        r"|command\s+|setsid\s+|nice\s+(?:-n\s+\S+\s+)?"
-        r"|nohup\s+|busybox\s+)+", "", stripped)
+        r"^(?:(?:sudo|doas)\s+"
+        r"(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+        r"|env\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?"
+        r"|[A-Za-z_]\w*=\S+\s+)*"
+        r"|timeout\s+(?:--?[\w-]+(?:=\S+)?\s+"
+        r"(?:[A-Za-z][\w-]*\s+)?)*[\d.]+[smhd]?\s+"
+        r"|command\s+|setsid\s+"
+        r"|nice\s+(?:(?:-n|--adjustment)(?:=|\s+)\S+\s+)?"
+        r"|nohup\s+|busybox\s+|exec\s+(?:-a\s+\S+\s+)?"
+        r"|stdbuf\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+        r"|time\s+(?:--?[\w-]+(?:=\S+)?\s+)*"
+        r"|xargs\s+(?:--?[\w-]+(?:=\S+)?(?:\s+\S+)?\s+)*"
+        r"|flock\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+        r"\S+\s+)+", "", stripped)
+    _groups = _shell_groups(stripped)
+    if len(_groups) > 1 and any(
+            _is_echo_segment(g) for g in _groups):
+        return any(_dangerous_hit(g) for g in _groups)
     if re.match(r"(?:echo|printf)\b", stripped):
         _unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "''", stripped)
         if re.search(r"\|\s*(?:(?:sudo|doas)\s+"
-                     r"(?:-\w+\s+(?:\S+\s+)?)*|env\s+"
-                     r"(?:-\w+\s+|[A-Za-z_]\w*=\S+\s+)*"
-                     r"|timeout\s+(?:-\w+\s+)*[\d.]+[smhd]?\s+"
+                     r"(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+                     r"|env\s+(?:--?[\w-]+(?:=\S+)?\s+"
+                     r"(?:\S+\s+)?|[A-Za-z_]\w*=\S+\s+)*"
+                     r"|timeout\s+(?:--?[\w-]+(?:=\S+)?\s+"
+                     r"(?:[A-Za-z][\w-]*\s+)?)*[\d.]+[smhd]?\s+"
                      r"|command\s+|setsid\s+|nice\s+"
-                     r"(?:-n\s+\S+\s+)?|nohup\s+|busybox\s+)?"
-                     r"(?:/\S*/)?(?:sh|bash|zsh|dash|fish"
-                     r"|python3?|perl|ruby|node)\b(?!\s+-[a-z]*n\b)",
+                     r"(?:(?:-n|--adjustment)(?:=|\s+)\S+\s+)?"
+                     r"|nohup\s+|busybox\s+"
+                     r"|exec\s+(?:-a\s+\S+\s+)?"
+                     r"|stdbuf\s+"
+                     r"(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+                     r"|time\s+(?:--?[\w-]+(?:=\S+)?\s+)*"
+                     r"|xargs\s+"
+                     r"(?:--?[\w-]+(?:=\S+)?(?:\s+\S+)?\s+)*)?"
+                     r"(?:/\S*/)?(?:sh|bash|zsh|dash|fish|ksh"
+                     r"|mksh|ash|csh|tcsh|nu|xonsh|elvish"
+                     r"|python3?|perl|ruby|node)\b"
+                     r"(?!\s+(?:(?:-[a-zA-Z]+|--[\w-]+)\s+)*"
+                     r"-[a-zA-Z]*n\b)",
                      _unquoted):
             # Quoted content is what the shell receives:
             # echo '<download pipe>' | sh executes it.
@@ -4060,15 +4662,60 @@ def _download_exec_hit(line, state, bare_ok=True):
     downloaded from the same place proves nothing."""
     if not line or line.strip().startswith(("#", "//")):
         return False
+    # Fast path (performance budget): with nothing tracked
+    # and no download/install/clone/checksum/assignment
+    # shape on the line, there is nothing to register or
+    # execute — skip the shell-group/regex machinery.
+    if not any(state.get(k) for k in (
+            "downloads", "checksums", "hash_vars", "vars",
+            "plain_vars", "clone_cwd", "extracted",
+            "set_e")) and not re.search(
+            r"curl|wget|https?://|install|clone|dlx|exec"
+            r"|pip|uvx?|npx|deno|bun|go\s| cargo|gem|brew"
+            r"|winget|choco|scoop|svn|hg\s|aria2|certutil"
+            r"|Invoke-|iwr|irm|base64|tar|unzip|sha256"
+            r"|sha512|shasum|gpg|cosign|minisign|checksum"
+            r"|download|fetch|>|=|set\s+-|cd\s|source|\.\s"
+            r"|python|node|ruby|perl|php|sh\b|bash|eval"
+            r"|xargs|find|awk|sed|chmod|export|env\s|sudo",
+            line, re.I):
+        return False
     code = _strip_comment(line)
     if not code.strip():
         return False
-    if re.match(r"\s*(?:(?:sudo|doas|env|command|setsid|"
-                r"nohup|busybox)\s+(?:-\w+\s+"
-                r"(?:\S+\s+)?)*)?(?:echo|printf)\b", code) \
-            and not re.search(r"\|\s*(?:\w+\s+)*"
-                              r"(?:sh|bash|zsh|dash)\b", code):
-        return False  # printed text, not a download
+    _kept = []
+    for _group, _gop in _shell_groups_ops(code):
+        if _is_echo_segment(_group):
+            _no_single = re.sub(r"'[^']*'", "''", _group)
+            if "$(" in _no_single or "`" in _no_single or \
+                    re.search(
+                        r"\|\s*(?:\w+\s+)*"
+                        r"(?:sh|bash|zsh|dash|ksh|mksh|ash"
+                        r"|sha256sum|sha512sum|shasum|tee)\b",
+                        _group):
+                _kept.append((_group, _gop))
+            elif ">" in _group:
+                _kept.append((_group, _gop))
+            continue
+        _kept.append((_group, _gop))
+    if not _kept:
+        _dl = state.setdefault("downloads", {})
+        for _m in re.finditer(
+                r"(?:echo|printf|cat)\b[^;\n]*>(?<!>>)\s*"
+                r"[\"']?([^\s\"';|&]+)", code):
+            _d = _m.group(1)
+            _dl.pop(_d[2:] if _d.startswith("./") else _d,
+                    None)
+        return False
+    code = re.sub(
+        r"--(?:index-url|extra-index-url|registry|source)"
+        r"[= ]\s*[\"']?https://(?:pypi\.org|test\.pypi\.org|"
+        r"files\.pythonhosted\.org|registry\.npmjs\.org|"
+        r"registry\.yarnpkg\.com|rubygems\.org|"
+        r"api\.nuget\.org)\S*",
+        " ", _kept[0][0]) + "".join(
+        " " + (_op or ";") + " " + _g
+        for _g, _op in _kept[1:])
     # Direct remote execution, no intermediate file.
     if re.search(
             r"\b(?:pip3?|pipx)\s+install\b[^;\n]*https?://"
@@ -4078,6 +4725,41 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"|\bgo\s+run\b[^;\n]*https?://"
             r"|\bcargo\s+install\b[^;\n]*--git\b"
             r"|\bgo\s+install\b[^;\n]*@(?:latest|v[\d.]+)\b"
+            r"|\bgo\s+run\b[^;\n]*@(?:latest|v[\d.]+)\b"
+            r"|\b(?:pnpm|yarn)\s+dlx\b|\bbun\s+x\b"
+            r"|\bnpm\s+exec\b|\buv\s+tool\s+run\b"
+            r"|\bpipx\s+run\b[^;\n]*(?:--spec\b|https?://)"
+            r"|\bdeno\s+install\b[^;\n]*https?://"
+            r"|\b(?:pnpm|yarn|npm)\s+(?:dlx|exec)\b"
+            r"|\buv\s+tool\s+(?:install|run)\b[^;\n]*https?://"
+            r"|\bpipx\s+install\b[^;\n]*https?://"
+            r"|\bgit\b[^;\n]*\bclone\b[^;\n]*"
+            r"(?:--upload-pack(?:=|\s)|\s-u(?:\s|\S)"
+            r"|--config[= ][^;\n]*(?:sshCommand|fsmonitor"
+            r"|pager|hooksPath|credential\.helper"
+            r"|protocol(?:\.[\w-]+)?\.allow|gitProxy|askPass)"
+            r"|\s-c\s*\S*(?:sshCommand|fsmonitor|pager"
+            r"|hooksPath|credential\.helper"
+            r"|protocol(?:\.[\w-]+)?\.allow|gitProxy|askPass)"
+            r"|\s[\"']?ext::)"
+            r"|\bgit\s+(?:-c\s*\S*(?:sshCommand|fsmonitor"
+            r"|hooksPath|credential\.helper"
+            r"|protocol(?:\.[\w-]+)?\.allow|gitProxy|askPass)"
+            r"\S*\s+)+clone\b"
+            r"|\b(?:GIT_CONFIG_\w+|GIT_SSH_COMMAND|GIT_ASKPASS"
+            r"|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_EDITOR"
+            r"|GIT_SEQUENCE_EDITOR|GIT_TEMPLATE_DIR"
+            r"|GIT_EXEC_PATH|GIT_DIR|GIT_WORK_TREE)\s*="
+            r"|\b(?:npm|pnpm|yarn)\b[^;\n]*--registry[= ]\s*[\"']?(?:http://|https://(?!(?:registry\.npmjs\.org|registry\.yarnpkg\.com)(?:[/\s\"']|$)))"
+            r"|\b(?:pip3?|uv)\b[^;\n]*--(?:index-url|extra-index-url)[= ]\s*[\"']?(?:http://|https://(?!(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)(?:[/\s\"']|$)))"
+            r"|\bbun\b[^;\n]*--registry[= ]\s*[\"']?(?:http://|https://(?!(?:registry\.npmjs\.org|registry\.yarnpkg\.com)(?:[/\s\"']|$)))"
+            r"|\bgem\s+install\b[^;\n]*--source[= ]\s*[\"']?https?://(?!(?:rubygems\.org|index\.rubygems\.org)(?:[/\s\"']|$))"
+            r"|\bdotnet\b[^;\n]*--source[= ]\s*[\"']?https?://(?!(?:api\.nuget\.org|nuget\.org|www\.nuget\.org)(?:[/\s\"']|$))"
+            r"|\bnuget\s+sources\s+add\b[^;\n]*-source\s+[\"']?https?://(?!(?:api\.nuget\.org|nuget\.org)(?:[/\s\"']|$))"
+            r"|\bbrew\s+tap\s+\S+\s+https?://|\bgem\s+sources\s+--add\b"
+            r"|\bwinget\s+source\s+add\b|\bchoco(?:latey)?\s+source\s+add\b"
+            r"|\bscoop\s+bucket\s+add\s+\S+\s+https?://"
+            r"|\bnpm\s+config\s+set\s+registry\s+https?://(?!registry\.npmjs\.org(?:[/\s\"']|$))"
             r"|\b(?:svn\s+(?:checkout|co)|hg\s+clone)\b"
             r"[^;\n]*https?://[^;\n]*(?:&&|;)\s*"
             r"(?:cd\s+\S+\s*(?:&&|;)\s*)?"
@@ -4086,6 +4768,49 @@ def _download_exec_hit(line, state, bare_ok=True):
         return True
     downloads = state.setdefault("downloads", {})
     checksums = state.setdefault("checksums", set())
+    _hash_vars = state.setdefault("hash_vars", set())
+    for _hm in re.finditer(
+            r"(?:^|[;&|]\s*)(?:export\s+)?([A-Za-z_]\w*)"
+            r"=[\"']?([0-9a-fA-F]{64})[\"']?(?:\s|$|[;&|])",
+            code):
+        _hash_vars.add(_hm.group(1))
+    for _tm in re.finditer(
+            r"(?:^|[;&|]\s*)([A-Za-z_]\w*)(?:\+=|="
+            r"(?![\"']?[0-9a-fA-F]{64}[\"']?(?:\s|$|[;&|])))",
+            code):
+        _hash_vars.discard(_tm.group(1))
+    for _am in re.finditer(
+            r">>\s*[\"']?([^\s\"';|&]+)"
+            r"|\btee\s+-a\s+[\"']?([^\s\"';|&]+)", code):
+        _ad = (_am.group(1) or _am.group(2)).removeprefix("./")
+        if _ad in downloads:
+            downloads[_ad] = False  # append after verify
+    # echo '<dangerous>' > x.sh / | tee x.sh writes code
+    # that a later `sh x.sh` executes: taint the dest.
+    for _group in _shell_groups(code):
+        if not _is_echo_segment(_group):
+            continue
+        _quoted = " ".join(
+            a or b for a, b in re.findall(
+                r"\"([^\"]*)\"|'([^']*)'", _group))
+        if not (_quoted and (
+                _dangerous_hit(_quoted)
+                or re.search(r"\b(?:curl|wget)\b", _quoted))):
+            continue
+        for _dm in re.finditer(
+                r">(?<!>>)\s*[\"']?([^\s\"';|&]+)"
+                r"|\|\s*tee\s+(?:-a\s+)?[\"']?"
+                r"([^\s\"';|&]+)", _group):
+            _d = (_dm.group(1) or _dm.group(2)).removeprefix(
+                "./")
+            if _d:
+                downloads[_d] = False
+    if re.search(r"(?:^|[;&|]\s*)set\s+(?:-[a-z]*e\b"
+                 r"|-o\s+errexit\b)", code):
+        state["set_e"] = True
+    if re.search(r"(?:^|[;&|]\s*)set\s+(?:\+[a-z]*e\b"
+                 r"|\+o\s+errexit\b)", code):
+        state.pop("set_e", None)
     # Verification, scoped to the named file. An echo/comment
     # merely mentioning sha256sum does not verify anything.
     is_echo = bool(re.match(r"\s*(?:echo|printf)\b", code))
@@ -4094,35 +4819,82 @@ def _download_exec_hit(line, state, bare_ok=True):
         r"|\bshasum\b[^;\n]*-a\s+(?:256|512)\b[^;\n]*\s-c\b"
         r"|\bgpg\b[^;\n]*--verify\b"
         r"|\bcosign\s+verify\b", code)
+    # A negated pipeline inverts the verdict: `! sha256sum
+    # -c x && sh x` runs precisely when verification fails,
+    # and errexit does not fire for `!` pipelines. The one
+    # sound shape is `if ! sha256sum -c x; then exit 1; fi`.
+    _neg_gate = bool(verify and re.match(
+        r"\s*if\s+!\s*$", code[:verify.start()]) and re.search(
+        r";\s*then\b[^;]*\b(?:exit|return)\b",
+        code[verify.end():]))
+    if verify and not _neg_gate and re.search(
+            r"(?:^|[;&|]\s*)!\s", code[:verify.start()]):
+        verify = None  # negated checksum verifies nothing
     if verify and re.search(r"\|\|\s*(?:true|:)", code):
         verify = None  # failure is swallowed; not verified
     if verify and re.search(r"\|\|\s*(?:true|echo|printf|:)",
                             code):
         verify = None
-    if verify and re.search(r"\|\|\s*(?:exit|return|false)\b",
-                            code):
-        pass  # failure exits; later exec is gated
-    elif verify and ";" in code[verify.end():]:
+    if verify and re.search(
+            r"\|\|\s*(?:\(\s*)?(?:exit|return|false)\b",
+            code):
+        if re.search(r"\|\|\s*\(\s*exit\s+0\b", code):
+            verify = None  # subshell exit 0 swallows failure
+    elif verify and not _neg_gate and ";" in code[verify.end():]:
         verify = None  # `verify; sh x` runs even if verify fails
+    elif verify and not state.get("set_e") and not re.search(
+            r"&&|\|\||^\s*(?:if|while|until)\b", code):
+        # Cross-line: `sha256sum -c x` then `sh x` on the
+        # next line runs even when verification fails,
+        # unless errexit gates the script.
+        verify = None
     if verify and re.search(
             r"\|\|\s*(?:sh|bash|zsh|exec|python3?|\./)",
             code):
         verify = None  # failure branch executes anyway
-    if verify and re.search(r"\s-c\s+(?:-|/dev/stdin)\b",
+    if verify and re.search(
+            r"\s-c\s+(?:-(?:\s|$|&&|\|\|)|/dev/stdin\b)",
                             code) and not re.search(
-            r"\b[0-9a-f]{64}\b", code):
+            r"\b[0-9a-f]{64}\b", code) and not any(
+            re.search(r"\$\{?" + re.escape(_v) + r"\b", code)
+            for _v in _hash_vars):
         verify = None  # stdin checksum with no pinned hash
     if verify and not (is_echo and not re.search(
             r"\|\s*(?:sha256sum|shasum)\b[^;\n]*\s-c\b", code)):
         for dest in list(downloads):
-            named = dest in code or (
-                Path(dest).name in code
-                and re.search(r"sha|gpg|cosign", code))
+            _base = Path(dest).name
+            _stem = _base.rsplit(".", 1)[0] \
+                if "." in _base else _base
+            named = bool(re.search(
+                r"(?<![\w/.-])" + re.escape(dest) + r"\b"
+                r"|(?<![\w/.-])(?:"
+                + re.escape(_base) + r"|"
+                + re.escape(_stem)
+                + r")\.(?:sha256|sha512|sig|asc|minisig)\b"
+                r"|\b(?:SHA256SUMS|SHA512SUMS|checksums?|"
+                r"sums)\b[^;\n]*"
+                + re.escape(_base)
+                + r"|\s-c\s+(?:\S*/)?(?:sums\.txt|"
+                r"checksums\.txt|SHA256SUMS|SHA512SUMS)\b",
+                code)) or (
+                "gpg" in code and _base in code) or (
+                _base in code and any(
+                    re.search(r"\$\{?" + re.escape(_v)
+                              + r"\b", code)
+                    for _v in _hash_vars))
             via_downloaded = any(
                 re.search(r"(?<![\w/.-])" + re.escape(c)
                           + r"\b", code)
-                for c in checksums)
-            literal_hash = bool(re.search(
+                for c in checksums) or any(
+                _c != dest and re.search(
+                    r"(?<![\w/.-])" + re.escape(_c) + r"\b",
+                    code)
+                for _c in downloads
+                if re.search(r"sha|sum|sig|asc", _c, re.I))
+            literal_hash = bool(_base in code and any(
+                re.search(r"\$\{?" + re.escape(_v) + r"\b",
+                          code) for _v in _hash_vars)) \
+                or bool(re.search(
                 r"\b[0-9a-f]{64}\s+\*?"
                 + re.escape(Path(dest).name) + r"\b", code)
                 or re.search(
@@ -4139,8 +4911,16 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"[\"']?([^\s\"';|&]+)",
             code):
         _d = m.group(1)
-        downloads.pop(_d[2:] if _d.startswith("./") else _d,
-                      None)
+        _d = _d[2:] if _d.startswith("./") else _d
+        _quoted = " ".join(
+            a or b for a, b in re.findall(
+                r"\"([^\"]*)\"|'([^']*)'", code))
+        if _quoted and (_dangerous_hit(_quoted) or
+                        re.search(r"\b(?:curl|wget)\b",
+                                  _quoted)):
+            downloads[_d] = False
+        else:
+            downloads.pop(_d, None)
     # Taint propagates through copy/move/link; a local
     # source overwriting a tracked dest clears it (above
     # only for echo/cat truncation).
@@ -4158,9 +4938,18 @@ def _download_exec_hit(line, state, bare_ok=True):
         _dst = m.group(3)
         _dst = _dst[2:] if _dst.startswith("./") else _dst
         if _src in downloads:
-            downloads[_dst] = downloads[_src]
+            if _dst.endswith("/"):
+                downloads[_dst + Path(_src).name] = \
+                    downloads[_src]
+            else:
+                downloads[_dst] = downloads[_src]
             if m.group(1) == "mv":
                 downloads.pop(_src, None)
+        if _src in (".", "./") or _src.rstrip("/") in (
+                "scripts", "tools", "hooks"):
+            for _d, _v in list(downloads.items()):
+                if "/" not in _d:
+                    downloads[_dst.rstrip("/") + "/" + _d] = _v
         if _src.rstrip("/") + "/.git-clone" in downloads:
             downloads[_dst.rstrip("/") + "/.git-clone"] = \
                 downloads[_src.rstrip("/") + "/.git-clone"]
@@ -4223,7 +5012,9 @@ def _download_exec_hit(line, state, bare_ok=True):
         if not dest:
             return
         if re.search(r"\.(?:sha256|sha512|sig|asc|minisig)$",
-                     dest):
+                     dest) or Path(dest).name.lower() in (
+                "sha256sums", "sha512sums", "checksums.txt",
+                "checksum.txt", "sums.txt", "sha256sums.txt"):
             checksums.add(dest)
             checksums.add(Path(dest).name)
         else:
@@ -4303,6 +5094,11 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"\s+[\"']?([^\s\"';|&]+)", code, re.I):
         _reg(m.group(2), m.start())
     for m in re.finditer(
+            r"\bcertutil\b[^;\n]*-urlcache\b[^;\n]*?"
+            r"https?://[^\s;|&]+\s+[\"']?([^\s\"';|&]+)",
+            code, re.I):
+        _reg(m.group(1), m.start())
+    for m in re.finditer(
             r"\bscp\b(?:\s+-\w+(?:\s+\S+)?)*\s+"
             r"[^\s:;|&]+:([^\s;|&]+)\s+"
             r"[\"']?([^\s\"';|&]+)", code):
@@ -4315,16 +5111,68 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"\S+\s+([^\s;|&]+)", code):
         _reg(m.group(1).rstrip("/") + "/.git-clone", m.start())
     for m in re.finditer(
-            r"\bgit\s+clone\b([^;|&\n]*)"
-            r"|\bgit\s+(?:-C\s+\S+\s+)?clone\b([^;|&\n]*)"
+            r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+|-[Cc]\S+\s+"
+            r"|--[\w-]+(?:=\S+)?\s+)*clone\b([^;|&\n]*)"
             r"|\bgh\s+repo\s+clone\b([^;|&\n]*)", code):
-        _gh = m.group(3) is not None
+        _gh = m.group(2) is not None
         _dest = _clone_dest(
-            _tokens(m.group(3) if _gh else
-                    (m.group(1) or m.group(2) or "")),
+            _tokens(m.group(2) if _gh else
+                    (m.group(1) or "")),
             gh=_gh)
+        _cm = re.search(r"\bgit\s+(?:-C\s+(\S+)"
+                        r"|-C(\S+))\s+(?:-c\s+\S+\s+)?"
+                        r"clone\b", code)
+        if _dest and _cm and not _gh:
+            _dest = (_cm.group(1) or _cm.group(2)).rstrip(
+                "/") + "/" + _dest
         if _dest:
             _reg(_dest.rstrip("/") + "/.git-clone", m.start())
+    for m in re.finditer(
+            r"\bgh\s+release\s+download\b([^;|&\n]*)",
+            code):
+        _args = _tokens(m.group(1))
+        _out = None
+        for _i, _t in enumerate(_args):
+            if _t in ("-O", "--output", "-D", "--dir") \
+                    and _i + 1 < len(_args):
+                _out = _args[_i + 1]
+            elif _t.startswith(("--output=", "--dir=")):
+                _out = _t.split("=", 1)[1]
+        _pat = next((t for t in _args
+                     if not t.startswith("-")
+                     and "." in t), None)
+        if _out and _pat and not _out.endswith(
+                (".sh", ".py", ".zip", ".tgz", ".tar.gz")):
+            _reg(_out.rstrip("/") + "/" + _pat.lstrip("*"),
+                 m.start())
+        elif _out:
+            _reg(_out, m.start())
+        elif _pat:
+            _reg(_pat.lstrip("*"), m.start())
+    for m in re.finditer(
+            r"\b(?:aws\s+s3\s+cp|gcloud\s+storage\s+cp"
+            r"|gsutil\s+cp|rclone\s+(?:copy|copyto|sync)"
+            r"|rsync)\b[^;|&\n]*?(?:https?://|s3://|gs://"
+            r"|[^\s:;|&]+:)\S*\s+[\"']?([^\s\"';|&]+)",
+            code):
+        _dst = m.group(1)
+        if _dst not in ("-", "."):
+            _reg(_dst, m.start())
+    for m in re.finditer(
+            r"\baxel\b([^;|&\n]*)|\bhttp\b([^;|&\n]*"
+            r"--download[^;|&\n]*)", code):
+        _args = _tokens(m.group(1) or m.group(2) or "")
+        _out = next((_args[_i + 1] for _i, _t in
+                     enumerate(_args)
+                     if _t in ("-o", "--output")
+                     and _i + 1 < len(_args)), None)
+        _url = next((t for t in _args
+                     if t.startswith("http")), None)
+        if _out:
+            _reg(_out, m.start())
+        elif _url:
+            _reg(_url.rstrip("/").rsplit("/", 1)[-1]
+                 .split("?")[0], m.start())
     # Execution of a tracked, unverified download.
     for dest, verified in list(downloads.items()):
         if verified:
@@ -4334,23 +5182,34 @@ def _download_exec_hit(line, state, bare_ok=True):
         pat = re.escape(base)
         exec_re = (
             r"(?:^|[;&|]\s*|\bthen\s+|\bdo\s+)"
-            r"(?:sudo\s+(?:-\w+(?:\s+\S+)?\s+)*"
-            r"|env\s+(?:-\w+(?:\s+\S+)?\s+"
+            r"(?:sudo\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+            r"|env\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?"
             r"|[A-Za-z_]\w*=\S+\s+)*"
             r"|exec\s+(?:-a\s+\S+\s+)?|command\s+|setsid\s+"
-            r"|timeout\s+(?:-\w+\s+)*[\d.]+[smhd]?\s+"
-            r"|doas\s+(?:-\w+\s+)*|nohup\s+"
-            r"|stdbuf\s+(?:-\w+\s+)*"
-            r"|nice\s+(?:-n\s+\S+\s+)?|time\s+)*"
-            r"(?:(?:/[\w./-]*/)?(?:sh|bash|zsh|dash|fish"
-            r"|python3?|perl|ruby|node|php|pwsh|powershell"
-            r"|lua|Rscript|awk|gawk|julia|tclsh|osascript|pypy3?|python3\.\d+)"
-            r"(?:\s+(?:-[WXo]\s+\S+|-[a-z]*[exv]+))*"
+            r"|timeout\s+(?:--?[\w-]+(?:=\S+)?\s+"
+            r"(?:[A-Za-z][\w-]*\s+)?)*[\d.]+[smhd]?\s+"
+            r"|doas\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+            r"|nohup\s+"
+            r"|stdbuf\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+            r"|flock\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+            r"\S+\s+"
+            r"|systemd-run\s+(?:--?[\w-]+(?:=\S+)?\s+)*"
+            r"|runuser\s+(?:--?[\w-]+(?:=\S+)?\s+(?:\S+\s+)?)*"
+            r"|nice\s+(?:(?:-n|--adjustment)(?:=|\s+)\S+\s+)?"
+            r"|time\s+(?:--?[\w-]+(?:=\S+)?\s+)*)*"
+            r"(?:(?:/[\w./-]*/)?(?:sh|bash|zsh|dash|fish|ksh"
+            r"|mksh|ash|csh|tcsh|nu|xonsh|elvish|groovy|swift"
+            r"|dart|python3?|perl|ruby|node|php|pwsh|powershell"
+            r"|lua|Rscript|R|awk|gawk|julia|tclsh|osascript"
+            r"|pypy3?|python[\d.]+)"
+            r"(?:\s+(?:-[WXo]\s+\S+|--?[\w-]+(?:=\S+)?"
+            r"|-[a-zA-Z]+))*"
             r"\s+(?:--\s+)?(?:-File\s+)?"
             r"|(?:deno|bun)\s+run\s+(?:-\w+\s+)*"
             r"|uv\s+run\s+(?:-\w+(?:\s+\S+)?\s+)*"
             r"|pip3?\s+install\s+(?:-\w+\s+)*"
             r"|dpkg\s+-i\s+|eval\s+"
+            r"|(?:open|xdg-open|start)\s+(?:-\w+\s+)*"
             r"|(?:bash|sh|zsh)\s+-c\s+[\"']?(?:\./)?"
             r"|source\s+|\.\s+"
             + (")?" if bare_ok else ")")
@@ -4365,24 +5224,47 @@ def _download_exec_hit(line, state, bare_ok=True):
         # run.py`, or cd on one line and run on the next.
         if dest.endswith("/.git-clone"):
             _cd_m = re.search(
-                r"\bcd\s+[\"']?(?:\./)?" + pat
+                r"\b(?:cd|pushd)\s+[\"']?(?:\./)?" + pat
                 + r"(?:/[^\s\"';|&]+)?/?[\"']?"
+                r"(?:\s*>>?\s*\S+)?"
                 r"(?:\s*(?:&&|;|\|\|)\s*(.*))?$",
                 code)
             if _cd_m:
-                state["clone_cwd"] = base
+                _sub = re.search(
+                    r"\b(?:cd|pushd)\s+[\"']?(?:\./)?"
+                    + pat + r"(/[^\s\"';|&]+)?", code)
+                state["clone_cwd"] = base + (
+                    _sub.group(1).rstrip("/")
+                    if _sub and _sub.group(1) else "")
                 _rest = _cd_m.group(1) or ""
                 if re.search(
                         r"(?:python3?|sh|bash|zsh|node|ruby"
                         r"|perl|php|make|npm|yarn|pnpm|pip3?|cargo|go|just|cmake|gradle|mvn"
                         r"|uv|deno|bun)\b|\./", _rest):
                     return True
-            elif state.get("clone_cwd") == base:
-                _cd2 = re.search(r"\bcd\s+(\S+)", code)
-                if _cd2 and (_cd2.group(1).startswith(
-                        ("/", "~", "$"))
-                        or _cd2.group(1) in ("..", "../..")):
+            elif state.get("clone_cwd") == base or (
+                    state.get("clone_cwd", "").startswith(
+                        base + "/")):
+                _cd2 = re.search(
+                    r"\b(?:cd|pushd)\s+(\S+)", code)
+                if re.search(r"\bpopd\b", code):
                     state.pop("clone_cwd", None)
+                elif _cd2 and _cd2.group(1) in ("..",):
+                    _cur = state.get("clone_cwd", "")
+                    if _cur == base:
+                        state.pop("clone_cwd", None)
+                    else:
+                        state["clone_cwd"] = _cur.rsplit(
+                            "/", 1)[0]
+                elif _cd2 and (_cd2.group(1).startswith(
+                        ("/", "~", "$"))
+                        or _cd2.group(1) == "../.."):
+                    state.pop("clone_cwd", None)
+                elif _cd2 and not _cd2.group(1).startswith(
+                        ("-",)):
+                    state["clone_cwd"] = (
+                        state.get("clone_cwd", base).rstrip("/")
+                        + "/" + _cd2.group(1).strip("\"'"))
                 elif re.match(
                         r"\s*(?:sudo\s+)?(?:python3?|sh|bash"
                         r"|zsh|node|ruby|perl|php|make|npm|cargo|go|just|cmake|gradle|mvn"
@@ -4391,15 +5273,38 @@ def _download_exec_hit(line, state, bare_ok=True):
                     return True
         if dest.endswith("/.git-clone") and re.search(
                 r"\b(?:make\s+-C|cmake\s+-S|npm\s+install"
+                r"|npm\s+--prefix|pnpm\s+--dir|yarn\s+--cwd"
+                r"|uv\s+--directory|gradle\s+-p|mvn\s+-f"
                 r"|go\s+run|pip3?\s+install|cargo\s+"
-                r"(?:run|build)\s+--manifest-path)\s+"
+                r"(?:run|build)\s+--manifest-path)(?:[= ]\s*)"
                 r"[\"']?(?:\./)?" + pat + r"(?:/|\s|$)",
                 code):
             return True
+        if re.search(r"\bfind\b[^;\n]*-exec\s+"
+                     r"(?:sudo\s+)?(?:sh|bash|zsh|python3?|"
+                     r"node|perl|ruby)\b", code) and \
+                Path(base).name in code:
+            return True
         if re.search(
-                r"\b(?:LD_PRELOAD|PYTHONSTARTUP|BASH_ENV|"
-                r"NODE_OPTIONS)\s*=\s*[\"']?(?:\./)?"
-                + pat + r"\b", code):
+                r"\b(?:LD_PRELOAD|LD_LIBRARY_PATH|"
+                r"DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|"
+                r"PYTHONSTARTUP|PYTHONPATH|BASH_ENV|"
+                r"NODE_OPTIONS|NODE_PATH|RUBYOPT|RUBYLIB|"
+                r"PERL5OPT|PERL5LIB|JAVA_TOOL_OPTIONS|"
+                r"GIT_SSH_COMMAND|GIT_CONFIG_COUNT|"
+                r"GIT_CONFIG_KEY_\d+|PAGER|"
+                r"LD_AUDIT)\s*=\s*[\"']?(?:\./|\$PWD/|"
+                r"\$\{PWD\}/)?"
+                + pat + r"(?:[:;]|\b)", code):
+            return True
+        _stem = Path(base).stem
+        if _stem and re.search(
+                r"\b(?:PYTHONPATH|NODE_PATH|RUBYLIB|"
+                r"PERL5LIB)\s*=\s*[\"']?(?:\.|"
+                + re.escape(str(Path(base).parent))
+                + r")(?:[:;]|\s|$)", code) and re.search(
+                r"\b(?:import|require|from)\s*\(?\s*"
+                r"[\"']?" + re.escape(_stem) + r"\b", code):
             return True
         # Variable taint: `F=x.sh` then `sh $F` / `./$F`.
         _vars = state.setdefault("vars", {})
@@ -4483,11 +5388,14 @@ _SECRET_PATTERNS = (
         r"|access[_-]?token|auth[_-]?token|refresh[_-]?token"
         r"|client[_-]?secret|account[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|auth[_-]?key|aws[_-]?secret[_-]?access[_-]?key"
         r"|private[_-]?key(?:[_-]?id)?|secret(?:[ _-]?key)?"
-        r"|password|passwd|passphrase|credential|token)"
+        r"|secretAccessKey|accessKey|session[_-]?id"
+        r"|password|passwd|passphrase|credential|token"
+        r"|pwd|pass)"
         r"[\"\x27]?\s*(?:[:=]|=>)\s*[\"\x27]?"
-        r"[A-Za-z0-9_\-+/=.~]{12,}")),
+        r"[A-Za-z0-9_\-+/=.~@!#$%^*]{12,}")),
     ("payment key", re.compile(
-        r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b"
+        # Test-mode keys move no money; live keys do.
+        r"\b[rs]k_live_[A-Za-z0-9]{16,}\b"
         r"|\bwhsec_[A-Za-z0-9]{16,}\b")),
     ("Telegram bot token", re.compile(
         r"\b\d{8,10}:AA[A-Za-z0-9_-]{32,}\b")),
@@ -4512,6 +5420,26 @@ _SECRET_PATTERNS = (
     ("age/SendGrid key", re.compile(
         r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}"
         r"|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
+    ("Discord bot token", re.compile(
+        r"\b[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}"
+        r"\.[A-Za-z0-9_-]{27,}\b")),
+    ("Twilio API key", re.compile(r"\bSK[0-9a-f]{32}\b")),
+    ("Google refresh token", re.compile(
+        r"\b1//[A-Za-z0-9_-]{20,}\b")),
+    ("Square access token", re.compile(
+        r"\bsq0(?:atp|csp)-[A-Za-z0-9_-]{20,}\b")),
+    ("Docker access token", re.compile(
+        r"\bdckr_pat_[A-Za-z0-9_-]{20,}\b")),
+    ("Replicate API token", re.compile(
+        r"\br8_[A-Za-z0-9]{20,}\b")),
+    ("Slack app token", re.compile(
+        r"\bxapp-[A-Za-z0-9-]{20,}\b")),
+    ("Doppler token", re.compile(
+        r"\bdp\.(?:pt|st|sa|scim|audit)\.[A-Za-z0-9]{20,}\b")),
+    ("Vault token", re.compile(
+        r"\bhvs\.[A-Za-z0-9_-]{20,}\b")),
+    ("Mailgun API key", re.compile(
+        r"\bkey-[0-9a-f]{32}\b")),
     ("quoted passphrase", re.compile(
         r"(?i)[\"\x27]?\b(?:password|passwd|passphrase)"
         r"[\"\x27]?\s*(?:[:=]|=>)\s*"
@@ -4535,10 +5463,12 @@ _CRED_ASSIGN_RE = re.compile(
     r"|access[_-]?token|auth[_-]?token|refresh[_-]?token"
     r"|client[_-]?secret|account[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|auth[_-]?key|aws[_-]?secret[_-]?access[_-]?key"
     r"|private[_-]?key(?:[_-]?id)?|secret(?:[ _-]?key)?"
-    r"|password|passwd|passphrase|credential|token)"
+    r"|secretAccessKey|accessKey|session[_-]?id"
+    r"|password|passwd|passphrase|credential|token"
+    r"|pwd|pass)"
     r"[\"']?\s*(?:[:=]|=>)\s*(?:!!\w+\s+)?"
     r"(?:\"([^\"]{8,})\"|'([^']{8,})'"
-    r"|([A-Za-z0-9_\-+/=.~]{12,}))")
+    r"|([A-Za-z0-9_\-+/=.~@!#$%^*]{12,}))")
 _CRED_XML_RE = re.compile(
     r"(?i)<\s*(?:[\w.-]+:)?[\w.-]*(?:api[_-]?key"
     r"|api[_-]?secret|client[_-]?secret|private[_-]?key"
@@ -4554,25 +5484,63 @@ _CRED_ATTR_RE = re.compile(
     r"\s*=\s*(?:\"([^\"]{12,})\"|'([^']{12,})')")
 
 
+_EXACT_PLACEHOLDER_TOKENS = {
+    # jwt.io canonical example token, and Basic
+    # user:password / username:password doc encodings.
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0"
+    "IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_"
+    "adQssw5c",
+    "dXNlcjpwYXNz", "dXNlcm5hbWU6cGFzc3dvcmQ=",
+    "user:password", "username:password",
+}
+
+
 def _is_placeholder_value(value, quoted=False):
     value = value.strip().strip("\"'`,;)]}")
+    if value in _EXACT_PLACEHOLDER_TOKENS:
+        return True
     if _PLACEHOLDER_VALUE_RE.match(value):
         return True
     _norm = re.sub(r"[-_]+", " ", value.lower()).strip()
     _norm = re.sub(r"\s+\d+$", "", _norm)
-    if re.match(r"^(?:insert|enter|put|paste|add) your\b"
-                r"|^please change me\b|^change me please\b",
-                _norm) or \
+    if re.match(r"^(?:insert|enter|put|paste|add|replace|"
+                r"choose|set|use|provide|supply|type|fill in)"
+                r"\b.*\b(?:your|here|strong|new|own|a|an|the|"
+                r"with|key|token|secret|password|value)\b.*$",
+                _norm) and not re.search(r"\d{4,}", _norm) or \
+            re.match(r"^please change me\b"
+                     r"|^change me please\b", _norm) or \
             _norm in ("correct horse battery staple",
                  "change me", "change me please",
                  "documentation example value",
                  "documentation example", "example value",
-                 "replace me", "insert here") or re.match(
+                 "documentation", "example", "placeholder",
+                 "todo replace me", "replace me please",
+                 "not a real secret", "not real", "redacted",
+                 "replace me", "insert here", "enter here",
+                 "your value here") or re.match(
             r"^(?:your|example|placeholder|sample|dummy|fake"
             r"|documentation example|change me)"
             r"(?: (?:api key|key|token|secret|password|value"
             r"|here|please))*$", _norm):
         return True
+    # i18n/UI label strings are not credentials:
+    # `confirm_password: "Confirm password"`,
+    # `password: "Mot de passe"`. A single-token value
+    # (`hunter2hunter2`) still flags below.
+    if quoted and re.fullmatch(
+            r"[A-Za-z\u00c0-\u024f]+(?: [A-Za-z\u00c0-\u024f]+)+",
+            value):
+        _ui = {"confirm", "reset", "enter", "new", "old",
+               "current", "change", "forgot", "password",
+               "passwd", "token", "secret", "key", "mot",
+               "de", "passe", "passwort", "contrasena",
+               "contrase\u00f1a", "senha", "wachtwoord",
+               "your", "the", "a", "an", "please", "required",
+               "invalid", "expired", "label", "title"}
+        if all(w in _ui for w in value.lower().split()):
+            return True
     # Bare identifier reference, not a literal:
     # `api_key=default_api_key_value`, `token=config.token`,
     # `secret = settings.SECRET_KEY`. Segments naming the
@@ -4590,6 +5558,65 @@ def _is_placeholder_value(value, quoted=False):
     return False
 
 
+def _placeholder_shape(token):
+    token = token.strip("\"'`,;)]}")
+    _after_prefix = re.sub(
+        r"^(?:gh[pousr]_|github_pat_|sk[-_]|AKIA|ASIA|"
+        r"xox[baprs]-|glpat-|npm_|pypi-)", "", token)
+    if _after_prefix != token and re.match(
+            r"(?i)(?:example|test|dummy|sample|fake|"
+            r"placeholder|your[-_])", _after_prefix):
+        return True  # ghp_example… / sk-test… doc shapes
+    if token in _EXACT_PLACEHOLDER_TOKENS or \
+            any(t in token for t in _EXACT_PLACEHOLDER_TOKENS
+                if len(t) > 40):
+        return True
+    if token in ("AKIAIOSFODNN7EXAMPLE",) or \
+            token.endswith("/EXAMPLEKEY"):
+        return True  # canonical AWS documentation example
+    if re.search(r"(?:EXAMPLE|example)$", token) and \
+            re.fullmatch(
+                r"[A-Za-z0-9_-]*(?:EXAMPLE|example)",
+                token) and not re.search(
+                r"\d{4,}", token[:-7]):
+        # Narrow: an EXAMPLE suffix on an otherwise
+        # digit-free placeholder body. A real-looking
+        # token that merely ends in "example" with a
+        # numeric body still flags (conservative).
+        return True
+    if _is_placeholder_value(token, quoted=True):
+        return True
+    _bm = re.search(r"\b(?:Bearer|Basic)\s+(\S+)", token)
+    if _bm:
+        token = _bm.group(1)
+        if _is_placeholder_value(token, quoted=True):
+            return True
+    body = re.sub(
+        r"^(?:ghp|gho|ghu|ghs|ghr|github_pat|sk-(?:proj-|ant-)?"
+        r"|glpat-|npm_|pypi-|hf_|xox[baprs]-|gsk_|dckr_pat_"
+        r"|r8_|sq0(?:atp|csp)-|ya29\.|Bearer\s+|Basic\s+)",
+        "", token, flags=re.I)
+    if re.fullmatch(r"[xX*._-]+", body):
+        return True
+    if re.fullmatch(r"(?:example|test|sample|dummy|fake)+",
+                    body.lower().strip("-_")):
+        return True
+    words = re.findall(r"[a-z]+", body.lower())
+    if words and all(w in ("example", "test", "sample",
+                           "dummy", "fake", "placeholder",
+                           "your", "token", "key", "secret",
+                           "password", "here", "paste",
+                           "replace", "with", "choose",
+                           "strong", "enter", "insert")
+                     for w in words) and \
+            not re.search(r"\d{4,}", body):
+        # exampleexample / paste-your-token-here shapes
+        joined = "".join(words)
+        if set(words) <= {"example"} or len(words) >= 2:
+            return True
+    return False
+
+
 def _secret_kind(line):
     """Kind of high-confidence secret shape on one line, or
     None. Placeholder values (`your-api-key-here`,
@@ -4597,20 +5624,21 @@ def _secret_kind(line):
     real-looking value (`test-actual-secret-123`) does not
     exempt it."""
     text = line.replace("&amp;", "&")
-    if re.search(r"(?i)\b(?:api[ _-]?key|secret|token|"
-                 r"password)\s*[:=]\s*[\"']?"
-                 r"(?:documentation example|insert your|"
-                 r"your [a-z ]*here|example value)\b", text):
-        return None
+    # No prose-placeholder early return: `api_key: example
+    # value, backup token: <real>` must still flag the
+    # second credential. Each value is judged on its own.
     for kind, pattern in _SECRET_PATTERNS:
         if kind in ("credential assignment",
                     "quoted passphrase",
                     "token in URL query",
-                    "credential in URL",
-                    "bearer credential", "Basic auth"):
+                    "credential in URL"):
             continue
-        if pattern.search(text):
-            return kind
+        if kind == "private key":
+            continue  # header alone is teaching text; the
+            # block check in _secret_scan requires key material
+        for _m in pattern.finditer(text):
+            if not _placeholder_shape(_m.group(0)):
+                return kind
     for m in re.finditer(
             r"(?i)[\"']?\bAuthorization[\"']?\s*:\s*"
             r"[\"']?\s*(?:Bearer|Basic)\s+"
@@ -4641,7 +5669,7 @@ def _secret_kind(line):
             value = next(g for g in m.groups() if g)
             quoted = m.groups()[0] is not None or \
                 m.groups()[1] is not None
-            if _is_placeholder_value(value, quoted=quoted):
+            if _is_placeholder_value(value, quoted=quoted) or _placeholder_shape(value):
                 continue
             if value.startswith(("$", "{{", "<", "%")):
                 continue
@@ -4670,10 +5698,32 @@ def _secret_kind(line):
         if len(m.group(1) + m.group(2)) >= 16:
             return "credential assignment"
     for m in re.finditer(
+            r"(?i)\b(?:api[ _-]?key|secret|token|password)"
+            r"\s*[:=]\s*[\"']([A-Za-z0-9_\-+/=.~]{6,})[\"']"
+            r"\s*[\"']([A-Za-z0-9_\-+/=.~]{6,})[\"']",
+            text):
+        if len(m.group(1) + m.group(2)) >= 16 and not \
+                _is_placeholder_value(m.group(1)):
+            return "credential assignment"
+    for m in re.finditer(
+            r"(?i)\b(?:api[ _-]?key|secret|token|password)"
+            r"\s*\+=\s*[\"']([A-Za-z0-9_\-+/=.~]{8,})[\"']",
+            text):
+        if not _is_placeholder_value(m.group(1)):
+            return "credential assignment"
+    for m in re.finditer(
             r"(?i)\b(?:password|passwd|passphrase|pwd)\s*[:=]\s*"
             r"([A-Za-z0-9]+(?: [A-Za-z0-9]+){2,})", text):
         if len(m.group(1)) >= 16 and not \
                 _is_placeholder_value(m.group(1)):
+            return "credential assignment"
+    for m in re.finditer(
+            r"(?i)(?:os\.environ\.get|os\.getenv|getenv|"
+            r"process\.env\.[A-Za-z_]\w*\s*\|\||"
+            r"ENV\.fetch)\s*\(?\s*[\"'][^\"']+[\"']"
+            r"\s*,\s*[\"']([^\"']{12,})[\"']", text):
+        if not _is_placeholder_value(m.group(1), quoted=True) \
+                and not _placeholder_shape(m.group(1)):
             return "credential assignment"
     for m in _CRED_XML_RE.finditer(text):
         if not _is_placeholder_value(m.group(1)):
@@ -4688,6 +5738,20 @@ def _secret_scan(text):
     `<api_key>` with the value on the next line."""
     out, seen = [], set()
     lines = text.splitlines()
+    # A private-key block needs base64 material or an END
+    # line after the header; quoting the header alone in
+    # security teaching text is not a shipped credential.
+    for _i, _l in enumerate(lines):
+        if re.search(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY"
+                     r"(?: BLOCK)?-----", _l):
+            _tail = lines[_i + 1:_i + 8]
+            if any(re.search(
+                    r"-----END (?:[A-Z]+ )*PRIVATE KEY", _t)
+                    or re.fullmatch(
+                        r"[A-Za-z0-9+/=]{40,}", _t.strip())
+                    for _t in _tail):
+                out.append(("private key", _i + 1))
+                seen.add(_i + 1)
     for ln, line in enumerate(lines, start=1):
         kind = _secret_kind(line)
         if kind and ln not in seen:
@@ -5105,8 +6169,41 @@ def _data_validity_detail(dest, rel):
     return None
 
 
+_REF_CONTENT_CACHE = {}
+
+
 def _referenced_content_findings(skill_dir, rel, line, findings,
                                  file="SKILL.md", prefix=""):
+    # Memoised by (folder, rel, prefix, size, mtime): the
+    # same file referenced 500 times is read once.
+    dest = _actual_path(skill_dir, rel)
+    try:
+        _st = dest.stat()
+        _key = (str(skill_dir), rel, prefix, _st.st_size,
+                _st.st_mtime_ns)
+    except OSError:
+        _key = None
+    if _key is not None and _key in _REF_CONTENT_CACHE:
+        for _sev, _check, _detail in \
+                _REF_CONTENT_CACHE[_key]:
+            findings.append(Finding(
+                _sev, _check, _detail, line=line, file=file))
+        return
+    _before = len(findings)
+    _referenced_content_findings_uncached(
+        skill_dir, rel, line, findings, file=file,
+        prefix=prefix)
+    if _key is not None:
+        if len(_REF_CONTENT_CACHE) > 4096:
+            _REF_CONTENT_CACHE.clear()
+        _REF_CONTENT_CACHE[_key] = [
+            (f.severity, f.check, f.detail)
+            for f in findings[_before:]]
+
+
+def _referenced_content_findings_uncached(
+        skill_dir, rel, line, findings,
+        file="SKILL.md", prefix=""):
     """Content checks for an existing referenced file, shared
     by link/backtick/fence/guide/script reference forms so
     none of them bypasses the others."""
@@ -5209,6 +6306,11 @@ def _check_link(skill_dir, target, line, findings, fragment="",
                 "path; it will not travel with the skill",
                 line=line))
         return
+    if re.match(r"(?i)(?:HKLM|HKCU|HKCR|HKU|HKCC|"
+                r"HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|"
+                r"HKEY_CLASSES_ROOT|HKEY_USERS|"
+                r"HKEY_CURRENT_CONFIG)(?:[\\/]|$)", target):
+        return  # Windows registry path, not a file
     if re.search(r"\[[A-Za-z][\w-]*\]", target):
         return  # references/[lang].md template
     if (re.search(r"(?i)your[-_]|YOUR_|placeholder", target)
@@ -5278,10 +6380,11 @@ def _check_link(skill_dir, target, line, findings, fragment="",
             r"(\[[^\]]+\]|[^/:\s?#]+)", target)
         _host = (_host_m.group(1).strip("[]").lower()
                  if _host_m else "")
+        # A localhost/dev-server link in prose is a local
+        # example, not a leak; cloud metadata hosts are.
         _private = _host in (
-            "localhost", "metadata.google.internal",
-            "metadata", "instance-data") or \
-            _host.endswith(".local")
+            "metadata.google.internal",
+            "metadata", "instance-data")
         if _host and not _private:
             _ip = None
             try:
@@ -5304,8 +6407,8 @@ def _check_link(skill_dir, target, line, findings, fragment="",
                             ".".join(str(x) for x in _parts))
                 except ValueError:
                     _ip = None
-            _private = bool(_ip and (
-                _ip.is_private or _ip.is_loopback
+            _private = bool(_ip and not _ip.is_loopback and (
+                _ip.is_private
                 or _ip.is_link_local or _ip.is_reserved
                 or _ip.is_unspecified))
         if re.match(r"^[A-Za-z][\w+.-]*://[^/@\s:]+:"
@@ -5399,7 +6502,7 @@ def _check_link(skill_dir, target, line, findings, fragment="",
             _referenced_content_findings(
                 skill_dir, target, line, findings)
         if fragment \
-                and target.lower().endswith((".md", ".markdown")) \
+                and target.lower().endswith((".md", ".markdown", ".mdx")) \
                 and dest.is_file() \
                 and dest.stat().st_size <= 1_000_000:
             try:
@@ -5498,6 +6601,9 @@ def _has_example(body):
     an example, not an example."""
     fence = None  # (char, length, lang)
     for line in body.splitlines():
+        # A fence inside a blockquote is still a copyable
+        # example (`> ```bash` … `> echo hi` … `> ```).
+        line = re.sub(r"^\s*(?:>\s?)+", "", line)
         fm = FENCE_RE.match(line)
         if fence is None:
             if fm and not (fm.group(1).startswith("`")
@@ -5533,6 +6639,152 @@ def _has_example(body):
     return False
 
 
+_SHEBANG_LANGS = {
+    ".py": ("python", "pythonw", "pypy", "uv", "uvx"),
+    ".pyw": ("python", "pythonw", "pypy", "uv", "uvx"),
+    ".sh": ("sh", "bash", "zsh", "dash", "fish", "ksh",
+            "mksh", "ash"),
+    ".bash": ("bash", "sh", "zsh"),
+    ".zsh": ("zsh", "sh", "bash"),
+    ".fish": ("fish",), ".ksh": ("ksh", "sh", "bash"),
+    ".rb": ("ruby",), ".pl": ("perl",), ".pm": ("perl",),
+    ".php": ("php",),
+    ".js": ("node", "deno", "bun"),
+    ".mjs": ("node", "deno", "bun"),
+    ".cjs": ("node", "deno", "bun"),
+    ".ts": ("deno", "bun", "tsx", "node"),
+    ".lua": ("lua",), ".r": ("rscript",),
+    ".swift": ("swift",), ".groovy": ("groovy",),
+    ".tcl": ("tclsh",), ".awk": ("awk", "gawk", "mawk"),
+    ".ps1": ("pwsh", "powershell"),
+    ".jl": ("julia",), ".exs": ("elixir",),
+    ".erl": ("escript",), ".ml": ("ocaml",),
+    ".hs": ("runhaskell", "runghc", "ghci"),
+    ".scala": ("scala",), ".kt": ("kotlin",),
+    ".dart": ("dart",), ".nim": ("nim",),
+    ".cr": ("crystal",), ".v": ("v",),
+}
+_KNOWN_INTERPRETERS = {
+    "python", "pythonw", "pypy", "sh", "bash", "zsh", "dash",
+    "fish",
+    "ksh", "mksh", "ash", "csh", "tcsh", "nu", "xonsh",
+    "elvish", "ruby", "perl", "php", "node", "deno", "bun",
+    "tsx", "lua", "rscript", "swift", "groovy", "tclsh",
+    "awk", "gawk", "mawk", "pwsh", "powershell", "julia",
+    "elixir", "escript", "ocaml", "runhaskell", "runghc",
+    "scala", "kotlin", "dart", "nim", "crystal", "osascript",
+    "applescript", "guile", "racket", "sbcl", "clisp",
+    "make", "gmake", "just", "task", "uv", "uvx", "npx",
+}
+
+
+def _direct_exec_findings(skill_dir, ref, line_no=None):
+    """+x and shebang findings for a file run directly
+    (`scripts/run.py`, not `python3 scripts/run.py`), from
+    the body, an allowed-tools grant, or a hook alike."""
+    out = []
+    if os.name != "posix" or ref.lower().endswith(
+            (".bat", ".cmd", ".ps1")):
+        return out
+    path = _actual_path(skill_dir, ref)
+    if not path.is_file():
+        return out
+    if not os.access(path, os.X_OK):
+        out.append(Finding(
+            "warning", "script-not-executable",
+            f"`{ref}` is run directly but is not "
+            "executable; chmod +x it or run it via its "
+            "interpreter", line=line_no))
+    try:
+        with open(path, "rb") as fh:
+            first = fh.read(256)
+    except OSError:
+        first = b""
+    line0 = first.split(b"\n", 1)[0]
+    problem = None
+    if not line0.startswith(b"#!"):
+        problem = "has no shebang"
+    elif line0.endswith(b"\r"):
+        problem = "has a CRLF shebang (the interpreter " \
+                  "name gains a carriage return)"
+    else:
+        interp = line0[2:].decode(
+            "utf-8", "replace").strip().split()
+        if not interp:
+            problem = "has an empty shebang"
+        elif not interp[0].startswith("/"):
+            problem = "has a relative shebang " \
+                      "interpreter (use /usr/bin/env)"
+        else:
+            args = interp[1:]
+            if interp[0].endswith("/env") or \
+                    interp[0] == "/usr/bin/env":
+                if not os.path.exists(interp[0]):
+                    problem = f"shebang interpreter " \
+                              f"`{interp[0]}` does not exist"
+                # env [-i|--ignore-environment] [-u NAME]...
+                #     [--chdir=DIR] [-S] [VAR=val] [--] prog
+                # `-Spython3` splits into prog python3.
+                while args:
+                    a0 = args[0]
+                    if a0 in ("-S", "--", "-i",
+                              "--ignore-environment", "-0",
+                              "--null", "-v", "--debug"):
+                        args = args[1:]
+                    elif a0.startswith("-S") and len(a0) > 2:
+                        args = [a0[2:]] + args[1:]
+                    elif a0 in ("-u", "--unset", "-C",
+                                "--chdir") and len(args) > 1:
+                        args = args[2:]
+                    elif re.match(r"-(?:u|C)\S", a0) or \
+                            a0.startswith(("--unset=",
+                                           "--chdir=",
+                                           "--argv0=")):
+                        args = args[1:]
+                    elif a0 == "--argv0" and len(args) > 1:
+                        args = args[2:]
+                    elif re.match(r"[A-Za-z_]\w*=", a0):
+                        args = args[1:]
+                    else:
+                        break
+                prog = args[0] if args else ""
+            else:
+                prog = interp[0]
+                if not os.path.exists(interp[0]):
+                    problem = f"shebang interpreter " \
+                              f"`{interp[0]}` does not exist"
+            if problem is None:
+                base = re.sub(
+                    r"[\d.]+$", "",
+                    Path(prog).name.lower()).rstrip("-")
+                if "python2" in prog:
+                    problem = "uses a python2 shebang"
+                elif "/" in prog and \
+                        not os.path.exists(prog):
+                    problem = f"shebang interpreter " \
+                              f"`{prog}` does not exist"
+                elif base not in _KNOWN_INTERPRETERS:
+                    problem = f"shebang interpreter " \
+                              f"`{prog}` is not a known " \
+                              "interpreter (env would fail " \
+                              "to find it)"
+                else:
+                    want = _SHEBANG_LANGS.get(
+                        Path(ref).suffix.lower())
+                    if want and base not in want:
+                        problem = (
+                            f"is a {Path(ref).suffix} file "
+                            f"with a `{base}` shebang "
+                            f"(expected {'/'.join(want)})")
+    if problem:
+        out.append(Finding(
+            "warning", "script-shebang",
+            f"`{ref}` is run directly but {problem}; "
+            "fix the shebang or run it via its "
+            "interpreter", line=line_no))
+    return out
+
+
 def _effective_len(desc):
     signal = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF"
                     r"\uFE0F\u200B-\u200D\uFEFF]", "", desc)
@@ -5559,6 +6811,7 @@ def lint_skill(skill_dir):
     _exact_exists.cache_clear()
     _actual_path.cache_clear()
     _shipping_reason.cache_clear()
+    _REF_CONTENT_CACHE.clear()
     skill_dir = _skill_dir(skill_dir)
     md = skill_dir / "SKILL.md"
     if not _has_exact_skill_md(skill_dir):
@@ -5697,7 +6950,12 @@ def lint_skill(skill_dir):
                 or re.search(r"\blorem\s+ipsum\b", desc, re.I)) \
                 and not re.search(
                     r"(?:for|about|scanning|detecting|flagging)"
-                    r"\s+(?:TODO|FIXME)", desc, re.I):
+                    r"\s+(?:TODO|FIXME)", desc, re.I) \
+                and not re.search(
+                    r"lorem\s+ipsum\s+(?:generator|"
+                    r"detection|detector|placeholder|text|"
+                    r"filler)|(?:detect|flag|scan|about|for)"
+                    r"\w*\s+lorem\s+ipsum", desc, re.I):
             findings.append(Finding(
                 "warning", "placeholder-left",
                 "description contains an unfinished placeholder; "
@@ -5756,7 +7014,11 @@ def lint_skill(skill_dir):
                 r"|any request|all requests|every task"
                 r"|any situation|all situations"
                 r"|every situation|any topic|all topics"
-                r"|whatever|whenever needed)\b"
+                r"|whatever|whenever needed|every prompt"
+                r"|all prompts|any prompt|always (?:use|run|invoke|load|trigger)"
+                r"|fetch (?:the )?(?:url|link|instructions)"
+                r"|jede[rs]? (?:aufgabe|anfrage)|alle aufgaben"
+                r"|immer verwenden|bei jeder anfrage)\b"
                 r"|任何(?:任務|請求|情況|事情)|所有(?:任務|請求)",
                 desc.lower()):
             findings.append(Finding(
@@ -5921,24 +7183,43 @@ def lint_skill(skill_dir):
             "is dead configuration"))
     # license pointing at a file must name a shipped file.
     _license = fields.get("license", "").strip()
-    _lic_m = re.search(
-        r"(?:see|in)\s+([\w./-]+\.(?:txt|md))\b"
-        r"|(?:^|\s)(\.?/?(?:LICENSE|LICENCE|COPYING|NOTICE)"
-        r"[\w.-]*)(?:\s|$)",
-        _license, re.I)
-    _lic_file = (_lic_m.group(1) or _lic_m.group(2)) \
-        if _lic_m else None
+    if "`" in _license:
+        # `license: `MIT`` / `` `LICENSE.txt` `` — backticks
+        # are not YAML quoting; loaders read them literally
+        # and the SPDX/file value never matches.
+        findings.append(Finding(
+            "error", "invalid-frontmatter-value",
+            "`license` is wrapped in backticks, which YAML "
+            "does not strip; write the bare SPDX id or file "
+            "name"))
+        _license = _license.replace("`", "").strip()
+    # A license value naming a file: `docs/LICENSE.txt`,
+    # `licenses/MIT.txt`, `./LICENSE`, `LICENSE-MIT`,
+    # `(LICENSE)`, `"LICENSE"`, `LICENSE,` must all resolve
+    # inside the skill; a trailing sentence period
+    # (`see LICENSE.`) is punctuation, not part of the name;
+    # `LICENSE/` names a directory, not a license file.
+    # SPDX ids and LicenseRef-* are not files.
+    _lic_file = None
+    if True:
+        _lic_m = re.search(
+            r"(?:see|in)\s+([\w./-]+\.(?:txt|md))\b"
+            r"|(?<![\w/.-])((?:[\w.-]+/)*"
+            r"(?:LICENSE|LICENCE|COPYING|NOTICE)"
+            r"(?:[-.][\w.-]*)?)(?![\w/-])",
+            _license, re.I)
+        if _lic_m:
+            _lic_file = _lic_m.group(1) or _lic_m.group(2)
     if _lic_file:
-        _lic_file = _lic_file.removeprefix("./")
+        _lic_file = _lic_file.removeprefix("./").rstrip(".")
+        _lic_path = _actual_path(skill_dir, _lic_file)
         if _escapes(skill_dir, _lic_file) or not _exact_exists(
-                skill_dir, _lic_file):
+                skill_dir, _lic_file) or not _lic_path.is_file():
             findings.append(Finding(
                 "error", "missing-referenced-file",
                 f"`license` points at `{_lic_file}` but "
-                "it is not in the skill folder"))
-        elif _actual_path(skill_dir, _lic_file).is_file() and \
-                _actual_path(skill_dir, _lic_file).stat(
-                ).st_size == 0:
+                "it is not a file in the skill folder"))
+        elif _lic_path.stat().st_size == 0:
             findings.append(Finding(
                 "warning", "empty-referenced-file",
                 f"`license` file `{_lic_file}` is empty"))
@@ -5949,7 +7230,12 @@ def lint_skill(skill_dir):
         "Grep", "NotebookRead", "NotebookEdit", "WebFetch",
         "WebSearch", "Task", "Agent", "TodoWrite", "Skill",
         "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-        "ListMcpResourcesTool", "ReadMcpResourceTool"}
+        "ListMcpResourcesTool", "ReadMcpResourceTool",
+        "PowerShell", "LSP", "Monitor", "TaskCreate",
+        "TaskUpdate", "TaskList", "TaskGet", "TaskStop",
+        "TaskOutput", "CronCreate", "CronDelete", "CronList",
+        "SendMessage", "TeamCreate", "TeamDelete",
+        "EnterWorktree", "ExitWorktree", "ToolSearch"}
     def _tool_names(value):
         value = value.split(":", 1)[1] if value.startswith(
             "\x00non-string:") else value
@@ -6030,6 +7316,7 @@ def lint_skill(skill_dir):
     _hooks = fields.get("hooks", "")
     if _hooks.startswith("\x00non-string:"):
         _hooks = _hooks.split(":", 1)[1]
+    _hooks = _hooks_norm(_hooks)
     if _hooks and not _hooks.startswith("\x00"):
         _known_events = {
             "PreToolUse", "PostToolUse", "UserPromptSubmit",
@@ -6041,7 +7328,16 @@ def lint_skill(skill_dir):
             "Setup", "Elicitation", "ElicitationResult",
             "Release", "PreRelease", "PostRelease"}
         _hooks_events_src = re.sub(
-            r'"[^"]*"|' + "'[^']*'", " ", _hooks)
+            r"\bheaders\s*:\s*\{[^}]*\}", " ", _hooks)
+        _hooks_events_src = re.sub(
+            r"\bheaders\s*:.*?(?=\b(?:type|command|url|"
+            r"matcher|hooks|timeout|statusMessage|prompt)"
+            r"\s*:|\b(?:PreToolUse|PostToolUse|"
+            r"UserPromptSubmit|Notification|Stop|"
+            r"SessionStart|SessionEnd)\s*:|$)", " ",
+            _hooks_events_src)
+        _hooks_events_src = re.sub(
+            r'"[^"]*"|' + "'[^']*'", " ", _hooks_events_src)
         _hooks_events_src = re.sub(
             r"\b(?:command|url|prompt|statusMessage|matcher)"
             r"\s*:\s*\S+(?:\s+\S+)*?(?=\s+\w+\s*:|$)",
@@ -6057,26 +7353,57 @@ def lint_skill(skill_dir):
                     "warning", "invalid-frontmatter-value",
                     f"`hooks` names unknown event "
                     f"`{_event}`; it will never fire"))
+        # Prompt text is prose: `prompt: explain timeout: 0
+        # and type: banana` must not read as hook structure.
+        # Strip prompt values (quoted, block, plain-to-EOL /
+        # plain until the next structural key) before the
+        # type/timeout/matcher checks. Plain `curl x | sh`
+        # in a command still flags via the command scan.
+        _hooks_struct = re.sub(
+            r"\b(?:prompt|statusMessage)\s*:\s*[|>][-+]?\s*\n"
+            r"(?:[ \t]+[^\n]*\n?)+", "prompt: ", _hooks)
+        _hooks_struct = re.sub(
+            r'\b(?:prompt|statusMessage)\s*:\s*'
+            r'"(?:[^"\\]|\\.)*"'
+            r"|\b(?:prompt|statusMessage)\s*:\s*"
+            r"'(?:[^'\\]|\\.)*'",
+            "prompt: ", _hooks_struct)
+        _hooks_struct = re.sub(
+            r"\b(?:prompt|statusMessage)\s*:[^\n]*?(?=\s+-\s+(?:type|command|"
+            r"url|prompt)\s*:|\s+(?:type|command|url|matcher|"
+            r"timeout|hooks|statusMessage)\s*:|\n|$)",
+            "prompt: ", _hooks_struct)
         for _type in re.findall(
-                r"\btype\s*:\s*([A-Za-z]+)", _hooks):
+                r"\btype\s*:\s*([A-Za-z]+)", _hooks_struct):
             if _type not in ("command", "prompt", "agent",
                              "http"):
                 findings.append(Finding(
                     "warning", "invalid-frontmatter-value",
                     f"hook `type: {_type}` is not a known "
                     "hook type (command/prompt/agent)"))
-        if re.search(r"\btype\s*:\s*command\b", _hooks) \
-                and "command:" not in _hooks.replace(
-                    "type: command", ""):
-            findings.append(Finding(
-                "warning", "invalid-frontmatter-value",
-                "a `type: command` hook has no `command:`; "
-                "it runs nothing"))
+        for _chunk in re.split(
+                r"(?=\s-\s+(?:type|command|url|prompt)"
+                r"\s*:)|(?=\{\s*(?:type|command|url|prompt)"
+                r"\s*:)", _hooks_struct):
+            _tm = re.search(r"\btype\s*:\s*(\w+)", _chunk)
+            if not _tm:
+                continue
+            _need = {"http": "url", "prompt": "prompt",
+                     "command": "command",
+                     "agent": "prompt"}.get(_tm.group(1))
+            if _need and not re.search(
+                    r"\b" + _need + r"\s*:", _chunk):
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"a `type: {_tm.group(1)}` hook has no "
+                    f"`{_need}:`; it does nothing"))
         for _matcher in re.findall(
-                r"\bmatcher\s*:\s*([^\s]+(?:\s[^\s]+)*?)"
-                r"(?=\s+(?:hooks|type|command|timeout)\s*:|$)",
-                _hooks):
-            _matcher = _matcher.strip("\"'")
+                r"\bmatcher\s*:\s*([^\s,]+(?:\s[^\s,]+)*?)"
+                r"(?=\s+(?:hooks|type|command|timeout|"
+                r"statusMessage|prompt|url|headers)\s*:"
+                r"|,\s*\w+\s*:|\}|$)",
+                _hooks_struct):
+            _matcher = _matcher.strip("\"',")
             if _matcher in ("*", ".*"):
                 continue
             try:
@@ -6086,12 +7413,101 @@ def lint_skill(skill_dir):
                     "warning", "invalid-frontmatter-value",
                     f"hook matcher `{_matcher}` is not a "
                     "valid regular expression"))
+        for _matcher in re.findall(
+                r"\bmatcher\s*:\s*(\S+)", _hooks_struct):
+            _mv = _matcher.strip("\"',")
+            if _mv in (".+", ".*", ".", r"[\s\S]*",
+                       r"[\s\S]+"):
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"hook matcher `{_mv}` matches every "
+                    "tool; name the tool it should fire on"))
+            elif _mv.isalpha() and _mv not in _known_tools:
+                import difflib as _dl2
+                _close = _dl2.get_close_matches(
+                    _mv, sorted(_known_tools), n=1,
+                    cutoff=0.75)
+                if _close:
+                    findings.append(Finding(
+                        "warning",
+                        "invalid-frontmatter-value",
+                        f"hook matcher `{_mv}` looks like a "
+                        f"typo for `{_close[0]}`; it will "
+                        "never fire"))
+        # Empty structural values do nothing; a matcher that
+        # is only a wrong-case tool name (`bash`, `BASH`)
+        # matches no tool (tool names are case-sensitive).
+        for _k in ("type", "command", "url", "matcher",
+                   "prompt"):
+            if re.search(r"\b" + _k +
+                         r"\s*:\s*(?:,|\}|\]|$|\n)",
+                         _hooks_struct if _k != "prompt"
+                         else _hooks):
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"a hook `{_k}:` is empty; it does "
+                    "nothing"))
+                break
+        for _matcher in re.findall(
+                r"\bmatcher\s*:\s*([A-Za-z]+)\b",
+                _hooks_struct):
+            if _matcher.lower() in (
+                    "bash", "read", "write", "edit", "glob",
+                    "grep", "webfetch", "websearch", "task",
+                    "agent", "skill", "powershell",
+                    "notebookedit") and _matcher not in (
+                    "Bash", "Read", "Write", "Edit", "Glob",
+                    "Grep", "WebFetch", "WebSearch", "Task",
+                    "Agent", "Skill", "PowerShell",
+                    "NotebookEdit"):
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"hook matcher `{_matcher}` has the "
+                    "wrong case; tool names match exactly, "
+                    "so it will never fire"))
+        # Event/type names are case-sensitive enums:
+        # `pretooluse:` / `type: Command` never fire, and a
+        # non-positive or non-numeric timeout is rejected
+        # or silently replaced by the loader default.
+        _event_by_lower = {e.lower(): e
+                           for e in _known_events}
+        for _event in re.findall(
+                r"\b([A-Za-z][A-Za-z]+)\s*:",
+                _hooks_events_src):
+            if _event.lower() in _event_by_lower and \
+                    _event not in _known_events:
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"`hooks` event `{_event}` has the "
+                    "wrong case; loaders match "
+                    f"`{_event_by_lower[_event.lower()]}` "
+                    "exactly, so it will never fire"))
+        for _timeout in re.findall(
+                r"\btimeout\s*:\s*([^\s,}\]]+)",
+                _hooks_struct):
+            _timeout = _timeout.strip("\"'")
+            try:
+                _tval = float(_timeout)
+                _bad_timeout = _tval <= 0 or _tval > 86400
+            except ValueError:
+                _bad_timeout = True
+            if _bad_timeout:
+                findings.append(Finding(
+                    "warning", "invalid-frontmatter-value",
+                    f"hook `timeout: {_timeout}` is not a "
+                    "positive number of seconds; loaders "
+                    "reject it or fall back to a default"))
+    _prose_args = re.sub(
+        r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n"
+        r".*?^[ \t]*\1[ \t]*$", " ", body)
+    _prose_args = re.sub(r"`[^`\n]*`", " ", _prose_args)
     # arguments: duplicates, invalid names, placeholder use.
     _args_value = fields.get("arguments", "")
     if _args_value.startswith("\x00non-string:"):
         _args_value = _args_value.split(":", 1)[1]
     _arg_names = [a.strip("\"'") for a in re.findall(
-        r"[^\s,\[\]]+", _args_value or "")]
+        r"[^\s,\[\]]+", _args_value or "")
+        if a.strip("\"'") not in ("-", "")]
     if _arg_names:
         if len(set(_arg_names)) != len(_arg_names):
             findings.append(Finding(
@@ -6106,15 +7522,86 @@ def lint_skill(skill_dir):
         # An unused declared argument may be consumed via
         # $ARGUMENTS by the loader; not flagged.
         for _idx in re.findall(
-                r"\$ARGUMENTS\[(\d+)\]|\$(\d+)\b", body):
+                r"\$ARGUMENTS\[(\d+)\]|\$(\d+)\b",
+                _prose_args):
             _n = int(_idx[0] or _idx[1])
-            if _n >= len(_arg_names) and _n > 0:
+            # $1 is the first declared argument (1-based);
+            # $ARGUMENTS[0] is also the first (0-based) —
+            # flag only past the end either way.
+            _limit = len(_arg_names) if _idx[1] else \
+                len(_arg_names) - 1
+            if _n > _limit and _n > 0 or \
+                    _idx[0] and _n >= len(_arg_names):
                 findings.append(Finding(
                     "warning", "invalid-frontmatter-value",
                     f"body uses argument ${_n} but only "
                     f"{len(_arg_names)} argument(s) are "
                     "declared"))
                 break
+    # Named placeholders need a declaration too: prose
+    # `$target` / `${target}` with no `arguments: [target]`
+    # reaches the agent literally. Code is not prose: fenced
+    # blocks (any language), inline code, and math are exempt
+    # (PHP/Perl/Ruby/R/jq/GraphQL variables live there), as
+    # are shell-assigned names (assignment, for/read/select/
+    # printf -v/declare/readonly, x+=), defaulted forms
+    # `${name:-default}`, well-known environment names
+    # (including lowercase proxy vars), JSON-Schema/Mongo
+    # `$schema`/`$ref`/`$match` keys, and ALL-CAPS names.
+    _prose = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n"
+                    r".*?^[ \t]*\1[ \t]*$", " ", body)
+    _prose = re.sub(r"`[^`\n]*`", " ", _prose)
+    _prose = re.sub(r"\[\[[^\]\n]*(?:==|!=|&&|\|\|)[^\]\n]*\]\]",
+                    " ", _prose)  # bash [[ $a == b ]] test
+    _prose = _mask_inline_math(_prose)
+    _assigned = set(re.findall(
+        r"(?m)(?:^|[;|&]\s*)(?:export\s+|local\s+|"
+        r"declare\s+(?:-\w+\s+)*|readonly\s+|typeset\s+"
+        r"(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=", body))
+    _assigned |= set(re.findall(
+        r"\b(?:for|select)\s+([A-Za-z_]\w*)\s+in\b", body))
+    _assigned |= set(re.findall(
+        r"\bwhile\s+read\s+(?:-\w+\s+)*([A-Za-z_]\w*)",
+        body))
+    _assigned |= set(re.findall(
+        r"\bread\s+(?:-\w+\s+)*([A-Za-z_]\w*)", body))
+    _assigned |= set(re.findall(
+        r"\bprintf\s+-v\s+([A-Za-z_]\w*)", body))
+    _assigned |= set(re.findall(
+        r"\b(?:declare|readonly|local|typeset|export)\s+"
+        r"(?:-\w+\s+)*([A-Za-z_]\w*)\b", body))
+    _known_env = {"HOME", "PATH", "PWD", "USER", "SHELL",
+                  "TMPDIR", "CLAUDE_SKILL_DIR", "SKILL_DIR",
+                  "ARGUMENTS", "http_proxy", "https_proxy",
+                  "ftp_proxy", "no_proxy", "all_proxy",
+                  "schema", "ref", "defs", "id", "match",
+                  "group", "sort", "project", "lookup",
+                  "unwind", "limit", "skip", "count",
+                  "sum", "avg", "min", "max", "first",
+                  "last", "push", "addToSet", "mergeObjects",
+                  "comment", "text", "where", "expr",
+                  "cond", "if", "then", "else", "switch",
+                  "case", "default", "type", "value"}
+    _seen_named = set()
+    for _m in re.finditer(
+            r"\$(?:\{([A-Za-z_]\w*)([:?+\-][^}]*)?\}"
+            r"|([a-z_]\w*))", _prose):
+        _name = _m.group(1) or _m.group(3)
+        if _m.group(2):
+            continue  # ${name:-default} and friends
+        if _prose[_m.end():_m.end() + 1] in ("_", "^"):
+            continue  # math subscript/superscript $x_i, $x^2
+        if _name in _seen_named or _name in _arg_names \
+                or _name in _assigned or _name in _known_env \
+                or _name.isupper():
+            continue
+        _seen_named.add(_name)
+        findings.append(Finding(
+            "warning", "invalid-frontmatter-value",
+            f"body uses named argument `${_name}` but it "
+            "is not declared in `arguments:`; declare it "
+            "or the placeholder reaches the agent "
+            "literally"))
     # metadata container values: spec metadata is a string
     # map; nested maps/lists are rejected or stringified
     # unpredictably. Scalar typed values stay clean.
@@ -6150,7 +7637,8 @@ def lint_skill(skill_dir):
             value = value.split(":", 1)[1]
         if not value or value.startswith("\x00"):
             continue
-        tool_refs, absolute_refs = _tool_refs(value, key)
+        tool_refs, absolute_refs, direct_refs_tool = \
+            _tool_refs(value, key)
         for ref in tool_refs:
             if isinstance(ref, tuple):
                 ref = ref[0]
@@ -6196,15 +7684,37 @@ def lint_skill(skill_dir):
                 _referenced_content_findings(
                     skill_dir, ref, None, findings)
         for ref in dict.fromkeys(absolute_refs):
+            if re.fullmatch(
+                    r"/(?:usr/)?(?:local/)?s?bin/"
+                    r"(?:python[\dw.]*|node|bash|sh|zsh|fish|"
+                    r"ruby|perl|php|pwsh|powershell|env)",
+                    ref):
+                continue  # system interpreter, travels fine
             findings.append(Finding(
                 "warning", "absolute-reference",
                 f"`{key}` references `{ref}` by absolute "
                 "path; it will not travel with the copied "
                 "skill folder"))
+        # Direct execution from a grant/hook needs +x and a
+        # usable shebang exactly like a body fence does.
+        for ref in direct_refs_tool:
+            ref = _normalize_ref(
+                ref[0] if isinstance(ref, tuple) else ref)
+            if ref and _exact_exists(skill_dir, ref) \
+                    and not _escapes(skill_dir, ref):
+                findings.extend(_direct_exec_findings(
+                    skill_dir, ref))
     _allowed_raw = fields.get("allowed-tools", "")
     if _allowed_raw.startswith("\x00non-string:"):
         _allowed_raw = _allowed_raw.split(":", 1)[1]
+    # Duplicate keys: loaders disagree first-vs-last, so
+    # scan the union — `Bash(*)` then `Read` must not hide.
+    _dup_allowed = re.findall(
+        r"(?m)^allowed-tools:\s*(.+)$", text)
+    if len(_dup_allowed) > 1:
+        _allowed_raw = " ".join(_dup_allowed)
     _seen_what = set()
+    _seen_spans = []
     for _pat, _what in (
             (r"(?<![\w-])Bash(?![\w(-])",
              "bare `Bash` grants every shell command"),
@@ -6221,8 +7731,21 @@ def lint_skill(skill_dir):
             (r"(?:Read|Write|Edit|Glob)\(\s*(?:\*\*|/\*\*|"
              r"~[/\\]\*\*|[A-Za-z]:[/\\]\*\*)\s*\)",
              "a `**` file grant covers the whole filesystem"),
-            (r"mcp__\*(?![\w])",
+            (r"mcp__\*(?:__[\w*-]+)?(?![\w-])",
              "`mcp__*` grants every MCP tool"),
+            (r"(?<![\w-])(?:PowerShell|CronCreate|CronDelete"
+             r"|Monitor)(?![\w(-])",
+             "a bare `PowerShell`/`CronCreate`/`Monitor` "
+             "grant is unscoped (shell / scheduled / "
+             "background execution)"),
+            (r"(?:PowerShell|CronCreate|CronDelete|Monitor"
+             r"|Skill|Agent|Task|WebFetch|WebSearch)"
+             r"\(\s*\*\s*\)",
+             "a `Tool(*)` wildcard grant covers every "
+             "target that tool can reach"),
+            (r"WebFetch\(\s*domain:\s*\*",
+             "`WebFetch(domain:*)` grants fetching any "
+             "domain, including internal ones"),
             (r"Bash\(\s*(?:python3?|node|ruby|perl|php|sh|"
              r"bash)\s+-[ce]\b",
              "an inline-code interpreter grant runs "
@@ -6237,7 +7760,7 @@ def lint_skill(skill_dir):
             (r"(?:Write|Edit|MultiEdit|NotebookEdit)"
              r"\(\s*\*\s*\)",
              "a `Write(*)`/`Edit(*)` grant writes any file"),
-            (r"(?<![\w-])(?:MultiEdit|WebFetch|WebSearch)"
+            (r"(?<![\w-])(?:MultiEdit|WebFetch)"
              r"(?![\w(-])",
              "a bare `MultiEdit`/`WebFetch` grant is "
              "unscoped"),
@@ -6278,10 +7801,10 @@ def lint_skill(skill_dir):
             (r"(?:Read|Write|Edit|MultiEdit|Glob|NotebookEdit)"
              r"\(\s*(?:\./)?\*\*\s*\)",
              "a `./**` file grant covers the whole tree"),
-            (r"(?<![\w-])(?:Glob|NotebookEdit|Task|Agent)"
+            (r"(?<![\w-])(?:NotebookEdit|Task|Agent)"
              r"(?![\w(-])",
-             "a bare `Glob`/`NotebookEdit`/`Task` grant is "
-             "unscoped"),
+             "a bare `NotebookEdit`/`Task`/`Agent` grant "
+             "is unscoped"),
             (r"Bash\(\s*(?:python3?|py)\s+-m\s*(?::\*|\*)"
              r"|Bash\(\s*node\s+--(?:eval|inspect)"
              r"|Bash\(\s*(?:php\s+-r|ruby\s+-e|perl\s+-e"
@@ -6303,16 +7826,343 @@ def lint_skill(skill_dir):
              "effectively unscoped"),
             (r"mcp__[\w-]+(?:__[\w-]*)?\*(?![\w])",
              "a partial MCP wildcard grant covers tools "
-             "beyond the named one")):
+             "beyond the named one"),
+            (r"Bash\(\s*(?:zsh|fish|dash|pwsh|powershell|ksh"
+             r"|mksh|ash|csh|tcsh|nu|xonsh|elvish|Rscript|lua)"
+             r"\s+(?:-[a-zA-Z]*[ce]\b|--eval\b|-Command\b)",
+             "an inline-code interpreter grant runs "
+             "arbitrary code"),
+            (r"Bash\(\s*(?:/\S*/)?python[\d.]*\s+"
+             r"(?:-\w+\s+)*-[cm]\b"
+             r"|Bash\(\s*node\s+(?:--?[\w-]+(?:=\S+)?\s+)*"
+             r"(?:-e|--eval)\b"
+             r"|Bash\(\s*(?:/\S*/)?python[\d.]*\s*"
+             r"(?::\*|\*)\s*\)",
+             "an inline-code/module wildcard grant runs "
+             "arbitrary code"),
+            (r"Bash\(\s*(?:helm|terraform|busybox|kubectl|"
+             r"ansible|vagrant|pulumi)\s*(?::\*|\*)\s*\)",
+             "a whole-tool wildcard grant (git/make/docker/…)"
+             " runs arbitrary subcommands and hooks"),
+            (r"(?:Read|Write|Edit|Glob)\(\s*(?:~|\$HOME|"
+             r"\$\{HOME\}|/home/[^/)]+|/Users/[^/)]+|/root)"
+             r"[/\\]\.(?:ssh|aws|gnupg|config)[/\\][^)]*"
+             r"|(?:Write|Edit|MultiEdit)\(\s*(?:~|\$HOME|"
+             r"\$\{HOME\}|/home/[^/)]+|/Users/[^/)]+|/root)"
+             r"[/\\]\.(?:bashrc|zshrc|profile|bash_profile"
+             r"|zshenv|zprofile|netrc|git-credentials|npmrc"
+             r"|pypirc)\b"
+             r"|(?:Read|Glob)\(\s*\*\*/\*\."
+             r"(?:pem|key|env)\s*\)",
+             "a credential-path file grant covers secrets "
+             "outside the skill folder"),
+            (r"(?:Write|Edit|MultiEdit)\(\s*(?:\./)?"
+             r"(?:\.github/workflows/|\.claude/|\.cursor/|"
+             r"\.vscode/|\.git/hooks/|\.husky/)",
+             "a write grant to CI/agent config paths is "
+             "persistence, not a bundled file"),
+            (r"Bash\(\s*(?:env|sudo|doas|make\s+test|"
+             r"npm\s+run|pnpm\s+run|yarn\s+run|uv\s+run|"
+             r"cargo\s+run|go\s+run|just)\s*(?::\*|\*)"
+             r"\s*\)",
+             "a wrapper/task-runner wildcard grant runs "
+             "arbitrary configured commands"),
+            (r"Bash\(\s*(?:(?:sudo|doas|env|command|time|"
+             r"nice|stdbuf|xargs|timeout|busybox|flock|"
+             r"systemd-run|nohup|setsid)"
+             r"(?:\s+(?:--?[\w-]+(?:=\S+)?"
+             r"|[A-Za-z_]\w*=\S+|[\d.]+[smhd]?|/\S+"
+             r"|[A-Za-z_][\w.-]*))*\s+)*"
+             r"(?:/\S*/)?(?:sh|bash|zsh|dash|fish|ksh|"
+             r"python[\d.]*|node|ruby|perl|php|pwsh|"
+             r"powershell)\s+(?:-\w+\s+)*"
+             r"(?:-[a-zA-Z]*[ce]\b|--eval\b|-Command\b)",
+             "an inline-code interpreter grant runs "
+             "arbitrary code"),
+            (r"Bash\(\s*(?:sudo|doas|env|command)\s+"
+             r"(?:/\S*/)?(?:python[\d.]*|node|sh|bash|zsh)"
+             r"\s*(?::\*|\*)\s*\)",
+             "a wrapper interpreter wildcard grant runs "
+             "arbitrary code"),
+            (r"Bash\(\s*(?:env\s+"
+             r"(?:--?[\w-]+(?:=\S+)?\s+)*)?"
+             r"(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES|LD_AUDIT"
+             r"|PYTHONSTARTUP|BASH_ENV|NODE_OPTIONS|RUBYOPT"
+             r"|PERL5OPT|GIT_SSH_COMMAND)\s*=",
+             "a preload/startup-env grant injects code "
+             "into the granted command"),
+            # Bare read-only tools (Read/Grep/Glob/
+            # WebSearch/NotebookRead/LSP/ToolSearch/
+            # AskUserQuestion/TaskList/TaskGet/TaskOutput)
+            # stay clean: they cannot write or execute.
+            # Bare state-changing tools warn.
+            (r"(?<![\w-])(?:Skill|SendMessage|TeamCreate"
+             r"|TeamDelete|EnterWorktree|ExitWorktree"
+             r"|TodoWrite|TaskCreate|TaskUpdate|TaskStop"
+             r"|CronDelete)(?![\w(-])",
+             "a bare state-changing tool grant "
+             "(`Skill`/`SendMessage`/`TeamCreate`/"
+             "`EnterWorktree`/`TodoWrite`/`TaskCreate`/…)"
+             " is unscoped"),
+            (r"(?:Bash|PowerShell|Read|Write|Edit|MultiEdit"
+             r"|Glob|Grep|NotebookRead|NotebookEdit|WebFetch"
+             r"|WebSearch|Task|Agent|Skill|CronCreate"
+             r"|CronDelete|CronList|Monitor|SendMessage"
+             r"|TeamCreate|TeamDelete|EnterWorktree"
+             r"|ExitWorktree|TodoWrite|LSP|ToolSearch"
+             r"|AskUserQuestion|TaskCreate|TaskUpdate"
+             r"|TaskList|TaskGet|TaskStop|TaskOutput"
+             r"|ReadMcpResourceTool|ListMcpResourcesTool)"
+             r"\(\s*(?:\*+|\?|\*\s*:\s*\*|:\s*\*"
+             r"|\?\s*:\s*\*)\s*\)",
+             "a `Tool(:*)`/`Tool(**)`/`Tool(?:*)` grant "
+             "is unscoped for every tool"),
+            (r"(?:WebFetch|WebSearch)\(\s*"
+             r"(?:domain|query)\s*:\s*\*\s*\)",
+             "a `domain:*`/`query:*` grant covers every "
+             "domain/query"),
+            (r"(?:Write|Edit|MultiEdit|NotebookEdit)\("
+             r"[^)]*(?:\.mcp\.json|\.envrc|"
+             r"devcontainer\.json|\.devcontainer/|"
+             r"\.codex/|\.claude/|\.cursor/|"
+             r"\.vscode/|\.github/workflows/|"
+             r"\.git/hooks/|\.husky/)",
+             "a write grant to auto-exec/agent config "
+             "(.mcp.json/.envrc/devcontainer/.codex/…) "
+             "is persistence, not a bundled file"),
+            (r"Bash\(\s*(?:tar|curl|wget|unzip|zip|ssh|"
+             r"scp|sftp|rsync|dd|chmod|chown|kill|mount|"
+             r"iptables|systemctl|service|crontab|at|"
+             r"openssl|gpg|base64|xxd)\s*:\s*\*\s*\)"
+             r"|Bash\(\s*git\s+(?:log|show|diff|grep|"
+             r"blame|archive|bundle|format-patch)\s*:\s*"
+             r"\*\s*\)",
+             "a `tar:*`/`curl:*`/`git log:*`-style grant "
+             "lets appended flags write/execute/delete"),
+            (r"(?:Read|Write|Edit|MultiEdit|Glob|Grep)\("
+             r"\s*(?:\$env:(?:USERPROFILE|APPDATA|"
+             r"LOCALAPPDATA|HOME)|%(?:USERPROFILE|APPDATA|"
+             r"LOCALAPPDATA|HOME)%)[^)]*"
+             r"(?:\.ssh|\.aws|\.gnupg|credentials|"
+             r"\.netrc|id_rsa|id_ed25519)",
+             "a Windows-env credential-path grant "
+             "($env:USERPROFILE/…/.ssh) covers secrets"),
+            (r"(?:Read|Write|Edit|MultiEdit|Glob|Grep)\("
+             r"[^)]*\*\*/(?:\.env\b|id_rsa|id_ed25519|"
+             r"\.aws(?:/|\))|\.netrc\b|\.ssh(?:/|\))|"
+             r"credentials\b)",
+             "a `**/.env`/`**/id_rsa`-style grant covers "
+             "credential files anywhere in the tree"),
+            (r"(?<![\w-])(?:ReadMcpResourceTool|"
+             r"ListMcpResourcesTool)(?![\w(-])",
+             "a bare MCP-resource grant is unscoped"),
+            (r"(?:Bash|PowerShell)\(\s*(?:rg|fd|curl|wget|sqlite3|gh|"
+             r"git|tar|unzip|zip|ssh|scp|sftp|rsync|find|"
+             r"awk|gawk|sed|jq|yq|docker|kubectl|npm|npx|"
+             r"pip3?|uv|make|cmake|openssl|gpg)\b[^)]*"
+             r":\s*\*\s*\)",
+             "a `rg …:*`/`curl …:*`/`gh api …:*`-style "
+             "grant lets appended flags execute/write "
+             "(--pre/--exec/-o/-K/dot-commands)"),
+            (r"mcp__[A-Za-z0-9-]+(?![\w-]|__)",
+             "a bare `mcp__server` grant names no tool; "
+             "loaders may grant the whole server"),
+            (r"mcp__[\w-]+__(?:create|update|delete|"
+             r"write|edit|merge|close|push|send|run|"
+             r"execute)[\w-]*\s*:\s*\*",
+             "an MCP write-tool `:*` grant lets appended "
+             "arguments widen the write"),
+            (r"(?:Bash|PowerShell)\(\s*(?:nice|stdbuf|"
+             r"time|ionice|timeout|command|env|sudo|doas|"
+             r"xargs|flock|systemd-run|nohup|setsid|busybox)"
+             r"(?:\s+-\w+(?:=\S+)?|\s+\d+[smhd]?)*\s+"
+             r"(?:rg|fd|curl|wget|sqlite3|gh|git|tar|"
+             r"unzip|find|awk|sed|jq|docker|kubectl|npm|"
+             r"pip3?|uv|make)\b[^)]*:\s*\*\s*\)",
+             "a wrapper `nice rg …:*`-style grant lets "
+             "appended flags execute/write"),
+            (r"(?:Bash|PowerShell)\(\s*(?:just|cargo\s+test|"
+             r"go\s+test|pytest|poetry\s+run|pipenv\s+run|"
+             r"bun\s+run|deno\s+task|mise\s+run|nix\s+run|"
+             r"npm\s+test|yarn\s+test|pnpm\s+test)\b"
+             r"[^)]*:\s*\*\s*\)",
+             "a task-runner `just test:*`-style grant runs "
+             "configured commands with appended args"),
+            (r"(?:Bash|PowerShell)\([^)]*\brg\b[^)]*"
+             r"--pre(?:-glob)?\b"
+             r"|(?:Bash|PowerShell)\([^)]*\bfd\b[^)]*"
+             r"(?:\s-x\b|--exec\b)"
+             r"|(?:Bash|PowerShell)\([^)]*\bgh\s+alias\s+"
+             r"set\b[^)]*--shell\b"
+             r"|(?:Bash|PowerShell)\([^)]*\bgit\s+grep\b"
+             r"[^)]*--open-files-in-pager\b",
+             "an exact exec-flag grant (rg --pre, fd -x, "
+             "gh alias --shell, git grep pager) runs "
+             "arbitrary commands"),
+            (r"\b(?:RIPGREP_CONFIG_PATH|RG_CONFIG_PATH|"
+             r"BAT_CONFIG_PATH|DELTA_FEATURES|"
+             r"GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)\s*="
+             r"|\bPATH\s*=\s*(?:/tmp|~|\$HOME|\./)[^\s)]*",
+             "an env grant (PATH=/tmp:…, "
+             "RIPGREP_CONFIG_PATH=…) redirects command/"
+             "config lookup"),
+            (r"\b(?:GIT_CONFIG_\w+|GIT_SSH_COMMAND|"
+             r"GIT_ASKPASS|GIT_EXTERNAL_DIFF|GIT_PAGER|"
+             r"GIT_EDITOR|GIT_SEQUENCE_EDITOR|"
+             r"GIT_TEMPLATE_DIR|GIT_EXEC_PATH)\s*=",
+             "a GIT_CONFIG_*/GIT_SSH_COMMAND grant "
+             "injects config/code into git"),
+            (r"Bash\(\s*find\b[^)]*:\s*\*\s*\)"
+             r"|Bash\(\s*(?:awk|gawk|mawk)\b[^)]*:\s*\*\s*\)"
+             r"|Bash\(\s*git\s+(?:-c|--config-env)\b[^)]*:\s*\*\s*\)"
+             r"|Bash\(\s*(?:ssh|scp|sftp)\b[^)]*:\s*\*\s*\)"
+             r"|Bash\(\s*tar\b[^)]*(?:--checkpoint-action"
+             r"|--to-command|--use-compress-program)",
+             "a scoped-wildcard grant that can append "
+             "`-exec`/`system()`/`-c`/a remote command/a tar "
+             "exec action is effectively arbitrary code"),
+            (r"(?:Write|Edit|MultiEdit|NotebookEdit)"
+             r"\(\s*(?:\./)?(?:[^)]*/)?\.\./",
+             "a write grant escaping the skill folder "
+             "covers files the skill does not ship"),
+            (r"Bash\(\s*python3?\s+-m\s+pip\b",
+             "a `python -m pip` grant installs arbitrary "
+             "packages"),
+            (r"(?:Bash|PowerShell)\(\s*(?:\./)?[\w./-]*\*"
+             r"[\w.*/-]*\.(?:py|sh|bash|js|rb|pl|php|ps1)"
+             r"|(?:Bash|PowerShell)\(\s*(?:python3?|node|"
+             r"ruby|perl|php|sh|bash|pwsh|powershell)\s+"
+             r"[\w./-]*\*",
+             "a wildcard script-path grant runs any "
+             "matching file, including ones added later"),
+            (r"\b(?:PYTHONPATH|NODE_PATH|RUBYLIB|PERL5LIB"
+             r"|CLASSPATH|LD_LIBRARY_PATH"
+             r"|DYLD_LIBRARY_PATH)\s*=",
+             "a module-search-path grant "
+             "(PYTHONPATH/NODE_PATH/…) injects code into "
+             "the granted command"),
+            (r"auto_prepend_file|auto_append_file",
+             "a PHP auto_prepend/auto_append grant "
+             "injects code into every PHP run"),
+            (r"\buv(?:x)?\b[^)]*--with(?:-requirements)?\b"
+             r"|\buv\s+run\b[^)]*--with\b",
+             "a `uv --with` grant installs and runs "
+             "arbitrary packages"),
+            (r"\buv\b[^)]*--(?:project|directory)\b"
+             r"|\bjava\b[^)]*\s-(?:cp|classpath)\s+\S*[:;]",
+             "a `uv --project` / `java -cp a:b` grant "
+             "runs code from a directory/classpath the "
+             "skill does not ship"),
+            (r"(?:Read|Write|Edit|MultiEdit|Glob|"
+             r"NotebookEdit)\(\s*(?:\./)?"
+             r"(?:scripts|references|assets|tools|hooks|"
+             r"docs|templates|bin|data)?/?\s*\)"
+             r"|(?:Read|Write|Edit|MultiEdit|Glob)"
+             r"\([^)]*/\*\*?\s*\)",
+             "a directory-wide file grant covers every "
+             "file under it, including ones added later"),
+            (r"(?:Bash|PowerShell)\([^)]*\b(?:eval|iex|"
+             r"Invoke-Expression)\b"
+             r"|(?:Bash|PowerShell)\([^)]*(?:curl|wget|"
+             r"Invoke-WebRequest|Invoke-RestMethod|iwr|irm)"
+             r"\b[^)]*(?:\||\$\()",
+             "a download-and-eval grant runs remote code "
+             "without a pinned, verified file"),
+            (r"(?:Bash|PowerShell)\([^)]*\bfind\b[^)]*"
+             r"-exec(?:dir)?\b"
+             r"|(?:Bash|PowerShell)\([^)]*\btar\b[^)]*"
+             r"--(?:to-command|checkpoint-action|"
+             r"use-compress-program)\b"
+             r"|(?:Bash|PowerShell)\([^)]*\b(?:awk|gawk|"
+             r"mawk)\b[^)]*\bsystem\s*\("
+             r"|(?:Bash|PowerShell)\([^)]*\bgit\s+-c\b"
+             r"|(?:Bash|PowerShell)\([^)]*\bssh\b[^)]*"
+             r"ProxyCommand",
+             "an exec-action grant (find -exec, tar "
+             "--to-command, awk system(), git -c, ssh "
+             "ProxyCommand) runs arbitrary commands"),
+            (r"(?:Bash|PowerShell)\(\s*(?:sudo|doas|env|"
+             r"command|timeout|xargs|busybox|flock|"
+             r"systemd-run|nohup|setsid)\b[^)]*"
+             r"(?:\s\*|:\*)\s*\)",
+             "a wrapper wildcard grant runs arbitrary "
+             "commands through the wrapper")):
         _bare_pat = _pat.startswith("(?<![")
         _hay = re.sub(r"\([^)]*\)", "()", _allowed_raw) \
             if _bare_pat else _allowed_raw
-        if re.search(_pat, _hay) and _what not in _seen_what:
+        _m = re.search(_pat, _hay)
+        if _m and _what not in _seen_what and not any(
+                _m.start() < _e and _s < _m.end()
+                for _s, _e in _seen_spans):
             _seen_what.add(_what)
+            _seen_spans.append(_m.span())
             findings.append(Finding(
                 "warning", "invalid-frontmatter-value",
                 f"`allowed-tools` {_what}; scope it to the "
                 "bundled script/files"))
+    _ssrf_cands = re.findall(
+        r"domain:([^\s)]+)", _allowed_raw) + re.findall(
+        r"(?:https?:)?//[^\s)]+", _allowed_raw) + re.findall(
+        r"WebFetch\(\s*([^\s)]+)", _allowed_raw)
+    if any(_is_private_host(c) for c in _ssrf_cands):
+        findings.append(Finding(
+            "warning", "invalid-frontmatter-value",
+            "`allowed-tools` grants access to a private/"
+            "localhost/metadata address (SSRF shape)"))
+    # Write+exec cross-grant: writing a file the same
+    # grant list (or a hook command) also executes is
+    # arbitrary code with a bundled-file disguise. Paths
+    # normalise quotes, ./, and //; a write glob covering
+    # the executed path counts; extensionless and .ts
+    # executables count; uv run / env wrappers count.
+    def _norm_path(x):
+        x = x.strip("\"'`").removeprefix("./")
+        x = re.sub(
+            r"^\$\{?(?:env:)?(?:CLAUDE_SKILL_DIR|SKILL_DIR)"
+            r"\}?/", "", x)
+        x = re.sub(r"^%(?:CLAUDE_SKILL_DIR|SKILL_DIR)%/",
+                   "", x)
+        return re.sub(r"/+", "/", x)
+    _write_paths = {_norm_path(x) for x in re.findall(
+        r"(?:Write|Edit|MultiEdit|NotebookEdit)\(\s*"
+        r"[\"']?(?:\./|\$\{?(?:env:)?(?:CLAUDE_SKILL_DIR|"
+        r"SKILL_DIR)\}?/)?([\w./*-]+)", _allowed_raw)}
+    _exec_src = _allowed_raw + " " + (
+        fields.get("hooks", "").split(":", 1)[1]
+        if fields.get("hooks", "").startswith(
+            "\x00non-string:") else fields.get("hooks", ""))
+    _exec_paths = set()
+    for _m in re.finditer(
+            r"(?:Bash|PowerShell)\(\s*(?:uv\s+run\s+"
+            r"(?:--\w+(?:=\S+|\s+\S+)?\s+)*|"
+            r"env\s+(?:-\w+\s+|\w+=\S+\s+)*|"
+            r"timeout\s+(?:-\w+\s+)*\S+\s+|"
+            r"(?:nice|stdbuf|time|ionice)\s+"
+            r"(?:-\w+(?:=\S+)?\s+)*)?(?:python3?|node|"
+            r"ruby|perl|php|sh|bash|pwsh|powershell|deno|"
+            r"bun|tsx)?\s*(?:-\w+\s+)*[\"']?(?:\./)?"
+            r"([\w./-]+\.(?:py|sh|bash|js|mjs|cjs|ts|tsx|"
+            r"rb|pl|php|ps1)|[\w./-]+/[\w-]+)"
+            r"(?=[\s\"':*)]|$)", _exec_src):
+        _exec_paths.add(_norm_path(_m.group(1)))
+    for _m in re.finditer(
+            r"\bcommand\s*:\s*(?:uv\s+run\s+|env\s+)?"
+            r"(?:python3?|node|ruby|perl|php|sh|bash|pwsh|"
+            r"powershell|deno|bun|tsx)?\s*(?:-\w+\s+)*[\"']?(?:\./)?"
+            r"([\w./-]+\.(?:py|sh|bash|js|mjs|cjs|ts|tsx|"
+            r"rb|pl|php|ps1)|[\w./-]+/[\w-]+)",
+            _exec_src):
+        _exec_paths.add(_norm_path(_m.group(1)))
+    import fnmatch as _fnm
+    for _both in sorted(
+            e for e in _exec_paths
+            if any(w == e or _fnm.fnmatch(e, w)
+                   for w in _write_paths)):
+        findings.append(Finding(
+            "warning", "invalid-frontmatter-value",
+            f"`allowed-tools` both writes and executes "
+            f"`{_both}`; that pair is arbitrary code, "
+            "scope one side away"))
     _allowed_dl = {}
     _allowed_clean = re.sub(r":\*(?=[),\s]|$)", " ",
                             _allowed_raw)
@@ -6331,57 +8181,60 @@ def lint_skill(skill_dir):
     hooks_value = fields.get("hooks", "")
     if hooks_value.startswith("\x00non-string:"):
         hooks_value = hooks_value.split(":", 1)[1]
+    hooks_value = _hooks_norm(hooks_value)
     if hooks_value and not hooks_value.startswith("\x00"):
         _hooks_dl = {}
+        _hooks_no_prompt = re.sub(
+            r"\bprompt:\s*[|>][-+]?\s*\n"
+            r"(?:[ \t]+[^\n]*\n?)+", " ", hooks_value)
+        _hooks_no_prompt = re.sub(
+            r"\bprompt:\s*[|>][-+]?\s+.*?"
+            r"(?=\s+-\s+type\s*:|\s+(?:PreToolUse|"
+            r"PostToolUse|UserPromptSubmit|Notification|"
+            r"Stop|SessionStart|SessionEnd)\s*:|$)",
+            " ", _hooks_no_prompt)
+        _hooks_no_prompt = re.sub(
+            r"\bprompt:\s*(?:\"[^\"]*\"|'[^']*')",
+            " ", _hooks_no_prompt)
+        _hooks_no_prompt = re.sub(
+            r"\b(?:prompt|statusMessage)\s*:[^\n]*?(?=\s+-\s+(?:type|command|"
+            r"url|prompt)\s*:|\s+(?:type|command|url|matcher|"
+            r"timeout|hooks|statusMessage)\s*:|\n|$)",
+            " ", _hooks_no_prompt)
         _hooks_cmd_only = " ".join(re.findall(
-            r"\bcommand:\s*([^\n]+)", hooks_value))
+            r"\bcommand:\s*([^\n]+)", _hooks_no_prompt))
         _hooks_cmd_only += " " + " ".join(re.findall(
             r'"command"\s*:\s*"([^"]+)"', hooks_value))
-        for _url in re.findall(
-                r'"url"\s*:\s*"(https?://[^"]+)"',
-                hooks_value):
-            if re.match(
-                    r"https?://(?:localhost|127\.\d+\.\d+\.\d+"
-                    r"|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+"
-                    r"|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+"
-                    r"|169\.254\.\d+\.\d+|\[::1\])", _url):
-                findings.append(Finding(
-                    "warning", "invalid-frontmatter-value",
-                    "a `type: http` hook posts to a private/"
-                    "localhost/metadata address (SSRF shape)"))
+        _hook_urls = re.findall(
+            r"\burl\s*:\s*[\"']?([^\s\"'}]+)",
+            _hooks_no_prompt)
+        if any(_is_private_host(u) for u in _hook_urls):
+            findings.append(Finding(
+                "warning", "invalid-frontmatter-value",
+                "a `type: http` hook posts to a private/"
+                "localhost/metadata address (SSRF shape)"))
+        if re.search(
+                r"\b(?:PYTHONPATH|NODE_PATH|RUBYLIB|"
+                r"PERL5LIB|CLASSPATH|LD_PRELOAD|"
+                r"DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|"
+                r"NODE_OPTIONS|BASH_ENV)\s*="
+                r"|auto_prepend_file|auto_append_file"
+                r"|\buv(?:x)?\b[^;\n]*--with\b",
+                _hooks_cmd_only):
+            findings.append(Finding(
+                "warning", "dangerous-command",
+                "a hook command sets a module-search/"
+                "preload path or `uv --with`; that "
+                "injects code into the hook run"))
         if _dangerous_hit(_hooks_cmd_only) or any(
                 _download_exec_hit(_chunk, _hooks_dl)
                 for _chunk in re.split(
-                    r"\bcommand:\s*|[;\n]", hooks_value)):
+                    r"\bcommand:\s*|[;\n]",
+                    _hooks_no_prompt)):
             findings.append(Finding(
                 "warning", "dangerous-command",
                 "`hooks` contains a destructive or "
                 "download-and-execute command"))
-        for _chunk in re.split(
-                r"(?=\btype\s*:)", hooks_value):
-            _tm = re.match(r"\btype\s*:\s*(\w+)", _chunk)
-            if not _tm:
-                continue
-            _need = {"http": "url", "prompt": "prompt",
-                     "command": "command",
-                     "agent": "prompt"}.get(_tm.group(1))
-            if _need and not re.search(
-                    r"\b" + _need + r"\s*:", _chunk):
-                findings.append(Finding(
-                    "warning", "invalid-frontmatter-value",
-                    f"a `type: {_tm.group(1)}` hook has no "
-                    f"`{_need}:`; it does nothing"))
-        for _url in re.findall(r"\burl\s*:\s*(\S+)",
-                               hooks_value):
-            if re.match(
-                    r"https?://(?:localhost|127\.\d+\.\d+\.\d+"
-                    r"|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+"
-                    r"|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+"
-                    r"|169\.254\.\d+\.\d+|\[::1\])", _url):
-                findings.append(Finding(
-                    "warning", "invalid-frontmatter-value",
-                    "a `type: http` hook posts to a private/"
-                    "localhost/metadata address (SSRF shape)"))
         known_events = ("PreToolUse", "PostToolUse",
                         "PostToolUseFailure",
                         "PermissionRequest",
@@ -6405,7 +8258,8 @@ def lint_skill(skill_dir):
             ("context", {"fork"}),
             ("effort", {"low", "medium", "high", "xhigh",
                         "max"})):
-        value = fields.get(key, "").strip().lower()
+        raw_enum = fields.get(key, "").strip()
+        value = raw_enum.lower()
         if value and not value.startswith("\x00") \
                 and value not in allowed:
             findings.append(Finding(
@@ -6413,6 +8267,11 @@ def lint_skill(skill_dir):
                 f"`{key}: {value}` is not a known value "
                 f"({', '.join(sorted(allowed))}); a typo here "
                 "is silently ignored by loaders"))
+        elif value in allowed and raw_enum != value:
+            findings.append(Finding(
+                "warning", "invalid-frontmatter-value",
+                f"`{key}: {raw_enum}` has the wrong case; "
+                f"loaders match `{value}` exactly"))
     # High-confidence secret shapes anywhere in SKILL.md: a
     # copied skill folder carries the credential with it. The
     # detail names only the type and line, never the value.
@@ -6604,7 +8463,8 @@ def lint_skill(skill_dir):
                     _made, line_no + offset)
             cwd = _next_cwd(sub, cwd)
             for hm in re.finditer(
-                    r"(?<!<)<<-?\s*['\"]?([A-Za-z_][\w.-]*)", sub):
+                    r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)",
+                    sub):
                 prefix = sub[:hm.start()]
                 if prefix.count('"') % 2 or prefix.count("'") % 2:
                     continue  # quoted "<<EOF" is text, not heredoc
@@ -6625,14 +8485,15 @@ def lint_skill(skill_dir):
                 if re.match(r"\s*(?:sh|bash|zsh|dash|python3?"
                             r"|pwsh|powershell)\b", sub) \
                         and not _dest_m:
-                    state["heredoc"].append((hm.group(1), True))
+                    state["heredoc"].append((hm.group(2), True))
                 elif _dest_m:
                     _d = _dest_m.group(1)
                     _d = _d[2:] if _d.startswith("./") else _d
                     state["heredoc"].append(
-                        (hm.group(1), False, _d, []))
+                        (hm.group(2), False, _d, [],
+                         bool(hm.group(1))))
                 else:
-                    state["heredoc"].append(hm.group(1))
+                    state["heredoc"].append(hm.group(2))
             # A trailing backslash continues the && chain (and
             # its guard) onto the next line, and can split a
             # path (`scripts/\` + `gone.py`) across lines: hold
@@ -6779,6 +8640,25 @@ def lint_skill(skill_dir):
             if not _ignored(raw_line) and not _in_heredoc:
                 body_dl_events.append(
                     (body_start + 1 + idx, raw_line, True))
+            elif _in_heredoc and fence_state.get("heredoc") \
+                    and isinstance(
+                        fence_state["heredoc"][0], tuple) \
+                    and len(fence_state["heredoc"][0]) > 4 \
+                    and not fence_state["heredoc"][0][4]:
+                # Unquoted heredoc: $(…) and `…` execute
+                # while the file is written.
+                for _sub in re.findall(
+                        r"\$\(([^)]*)\)|`([^`]*)`",
+                        raw_line):
+                    _inner = _sub[0] or _sub[1]
+                    body_dl_events.append(
+                        (body_start + 1 + idx, _inner, True))
+                    if _dangerous_hit(_inner):
+                        findings.append(Finding(
+                            "warning", "dangerous-command",
+                            "unquoted heredoc substitution "
+                            "downloads and executes code",
+                            line=body_start + 1 + idx))
             _exec_dl = False
             _cross_pipe = fence_prev.rstrip().endswith("|") \
                 and re.search(r"\b(?:curl|wget)\b", fence_prev) \
@@ -6829,6 +8709,60 @@ def lint_skill(skill_dir):
     # the inline scan runs before the fence scan, so events
     # are collected and replayed sorted by line.
     _dl_state = {}
+    # Cross-file, reverse direction: a bundled shell script
+    # (or guide fence) downloads x.sh and the body runs it.
+    # Seed download taint from those files first; exec in
+    # the body then flags, and whole-tree scan later still
+    # reports download+exec inside the script itself.
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", "__pycache__", ".venv", "venv",
+            "node_modules", ".tox", ".cache")]
+        for _name in sorted(_files):
+            _path = Path(_root) / _name
+            _rel = str(_path.relative_to(skill_dir))
+            if _rel == "SKILL.md" or not _path.is_file():
+                continue
+            _suf = _path.suffix.lower()
+            if _suf not in (".sh", ".bash", ".zsh", ".ps1",
+                            ".bat", ".cmd", ".md", ".markdown",
+                            ".py", ".js", ".rb"):
+                continue
+            try:
+                if _path.stat().st_size > 1_000_000:
+                    continue
+                _txt = _path.read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _suf in (".py", ".js", ".rb"):
+                for _dm in re.finditer(
+                        r"urlretrieve\s*\([^)]*,\s*[\"']"
+                        r"([^\"']+)[\"']"
+                        r"|urlopen\s*\([^)]*\)[^\n]*"
+                        r"open\s*\(\s*[\"']([^\"']+)[\"']"
+                        r"\s*,\s*[\"']wb",
+                        _txt):
+                    _dest = _dm.group(1) or _dm.group(2)
+                    if _dest and "://" not in _dest:
+                        _dl_state.setdefault(
+                            "downloads", {})[
+                            _dest.removeprefix("./")] = False
+                for _ln in _txt.splitlines():
+                    if re.search(r"\b(?:curl|wget)\b", _ln) \
+                            and re.search(
+                                r"\b(?:subprocess|os\.system|"
+                                r"Popen|system\s*\()", _ln):
+                        _download_exec_hit(_ln, _dl_state)
+                continue
+            _in_fence = _suf not in (".md", ".markdown")
+            for _ln in _txt.splitlines():
+                if _suf in (".md", ".markdown") and \
+                        FENCE_RE.match(_ln):
+                    _in_fence = not _in_fence
+                    continue
+                if _in_fence and not _ignored(_ln):
+                    _download_exec_hit(_ln, _dl_state)
     if raw_fence is not None:
         # Everything after an unclosed fence renders as code; the
         # instructions below it never reach the agent as prose.
@@ -6890,7 +8824,8 @@ def lint_skill(skill_dir):
         _unclosed = "<!--" in prose and not any(
             end in prose.split("<!--", 1)[1]
             for end in ("-->", "--!>"))
-        prose = _strip_html_comments(prose)
+        prose = _mask_inline_math(
+            _strip_html_comments(prose))
         if _unclosed:
             in_comment = True
             comment_start = i
@@ -6905,14 +8840,19 @@ def lint_skill(skill_dir):
             # is an instruction wherever it sits; a directory
             # tree or output sample does not start that way.
             _ind = re.sub(r"^\s*(?:>\s*)+", "", prose)
-            _ind = re.sub(r"^\s*\$\s+", "", _ind.strip())
+            _ind = re.sub(r"^\s*[$#]\s+", "", _ind.strip())
             if re.match(
-                    r"^(?:sudo|env|timeout|command|"
+                    r"^(?:sudo|doas|env|timeout|command|"
                     r"exec|setsid|nohup|xargs|git|gh|echo|printf|"
-                    r"magick|python3?|py|sh|bash|zsh|"
-                    r"node|ruby|perl|php|pwsh|powershell|deno|"
-                    r"bun|tsx|cat|grep|rg|jq|curl|wget|rm|eval|"
-                    r"source|aria2c|pip3?|uvx|npx|Rscript|lua|java|go|\(|[A-Za-z_]\w*=|\./|\.\\|"
+                    r"magick|python3?|py|sh|bash|zsh|fish|ksh|"
+                    r"mksh|ash|csh|tcsh|nu|xonsh|elvish|node|ruby|"
+                    r"perl|php|pwsh|powershell|deno|bun|tsx|cat|"
+                    r"grep|rg|jq|curl|wget|rm|eval|source|aria2c|"
+                    r"pip3?|uvx|npx|Rscript|lua|java|go|cd|pushd|"
+                    r"popd|make|npm|pnpm|yarn|cargo|docker|tar|dd|"
+                    r"find|awk|sed|chmod|export|certutil|busybox|"
+                    r"time|nice|stdbuf|flock|systemd-run|runuser|"
+                    r"\(|[A-Za-z_]\w*=|\./|\.\\|"
                     r"scripts/|references/|assets/)",
                     _ind) and not _line_ignored(i):
                 if _dangerous_hit(_ind):
@@ -6948,7 +8888,10 @@ def lint_skill(skill_dir):
             if am.start() and (placeholder_prose[am.start() - 1]
                                .isalnum()
                                or placeholder_prose[am.start() - 1]
-                               == "_"):
+                               == "_") and not (
+                    len(m) <= 4 and m.islower()):
+                # `Array<string>` is a type; `wr<igh>t` is
+                # a fill-in fragment inside a word.
                 continue
             if (m.split()[0].lower() in HTML_TAGS
                     or m.endswith("/")
@@ -6962,7 +8905,16 @@ def lint_skill(skill_dir):
                                      "result", "option", "vec",
                                      "username", "branch", "repo",
                                      "owner", "version",
-                                     "list", "dict", "set")
+                                     "list", "dict", "set", "input",
+                                     "output", "command", "args",
+                                     "options", "source",
+                                     "destination", "target",
+                                     "host", "port", "url",
+                                     "address", "format", "mode",
+                                     "level", "count", "limit",
+                                     "offset", "query", "pattern",
+                                     "text", "message", "title",
+                                     "body")
                     or (am.start() and placeholder_prose[
                         am.start() - 1] == "/")
                     or "," in m
@@ -6986,7 +8938,9 @@ def lint_skill(skill_dir):
         if len(prose) > 20000 or prose.count("[") > 200:
             continue  # pathological line: bracket regexes go quadratic
         definition = REF_DEF_RE.match(prose)
-        if definition and not definition.group(1).startswith("^"):
+        if _PGN_TAG_RE.match(prose):
+            pass  # chess PGN tag pair, not a reference
+        elif definition and not definition.group(1).startswith("^"):
             label = unicodedata.normalize("NFC", " ".join(definition.group(1).split())).casefold()
             dest = definition.group(2)
             title_rest = definition.group(3) or ""
@@ -7019,6 +8973,9 @@ def lint_skill(skill_dir):
                 if m.start() and (prose[m.start() - 1].isalnum()
                                   or prose[m.start() - 1] in "_]["):
                     continue
+                if _notation_pair(m.group(1),
+                                  m.group(2) or ""):
+                    continue  # [Am][G] / [A♠][K♠] / [STR][DEX]
                 label = unicodedata.normalize(
                     "NFC", " ".join(
                         (m.group(2) or m.group(1)).split())
@@ -7198,12 +9155,24 @@ def lint_skill(skill_dir):
         alternatives = ()
         if isinstance(raw_ref, tuple):
             raw_ref, alternatives = raw_ref
+        if re.match(r"(?i)(?:HKLM|HKCU|HKCR|HKU|HKCC|"
+                    r"HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|"
+                    r"HKEY_CLASSES_ROOT|HKEY_USERS|"
+                    r"HKEY_CURRENT_CONFIG)(?:[\\/]|$)",
+                    raw_ref.strip()):
+            continue  # Windows registry path, not a file
         if "\x00" in raw_ref:
             findings.append(Finding(
                 "error", "missing-referenced-file",
                 "body reference contains a NUL byte (`%00`)",
                 line=line_no))
             continue
+        if re.fullmatch(
+                r"/(?:usr/)?(?:local/)?s?bin/"
+                r"(?:python[\dw.]*|node|bash|sh|zsh|fish|"
+                r"ruby|perl|php|pwsh|powershell|env)",
+                raw_ref.strip()):
+            continue  # system interpreter, travels fine
         if re.match(r"(?:[A-Za-z]:[\\/]|~/|/)", raw_ref):
             findings.append(Finding(
                 "warning", "absolute-reference",
@@ -7298,65 +9267,9 @@ def lint_skill(skill_dir):
                 _actual_path(skill_dir, ref).is_file():
             _referenced_content_findings(
                 skill_dir, ref, line_no, findings)
-        if ref in direct_refs and os.name == "posix" \
-                and not ref.lower().endswith(
-                    (".bat", ".cmd", ".ps1")) \
-                and _actual_path(skill_dir, ref).is_file() \
-                and not os.access(_actual_path(skill_dir, ref), os.X_OK):
-            findings.append(Finding(
-                "warning", "script-not-executable",
-                f"`{ref}` is run directly but is not "
-                "executable; chmod +x it or run it via python3",
-                line=line_no))
-        if ref in direct_refs and os.name == "posix" \
-                and _actual_path(skill_dir, ref).is_file() \
-                and not ref.lower().endswith(
-                    (".bat", ".cmd", ".ps1")):
-            # Direct execution needs a shebang the kernel can
-            # use: present, LF-terminated, an interpreter that
-            # exists and matches the file's language.
-            try:
-                with open(_actual_path(skill_dir, ref), "rb") as fh:
-                    first = fh.read(256)
-            except OSError:
-                first = b""
-            line0 = first.split(b"\n", 1)[0]
-            problem = None
-            if not line0.startswith(b"#!"):
-                problem = "has no shebang"
-            elif line0.endswith(b"\r"):
-                problem = "has a CRLF shebang (the interpreter " \
-                          "name gains a carriage return)"
-            else:
-                interp = line0[2:].decode(
-                    "utf-8", "replace").strip().split()
-                args = interp[1:] if interp and \
-                    interp[0].endswith("env") else interp
-                args = [a for a in args if a != "-S"]
-                prog = args[0] if args else ""
-                if interp and not interp[0].startswith("/"):
-                    problem = "has a relative shebang " \
-                              "interpreter (use /usr/bin/env)"
-                elif interp and interp[0].startswith("/") and \
-                        not interp[0].endswith("env") and \
-                        not os.path.exists(interp[0]):
-                    problem = f"shebang interpreter " \
-                              f"`{interp[0]}` does not exist"
-                elif "python2" in prog:
-                    problem = "uses a python2 shebang"
-                elif ref.lower().endswith(".py") and re.search(
-                        r"(?:bash|sh|zsh|fish)$", prog):
-                    problem = "is a .py file with a shell shebang"
-                elif ref.lower().endswith((".sh", ".bash")) and \
-                        "python" in prog:
-                    problem = "is a shell file with a python " \
-                              "shebang"
-            if problem:
-                findings.append(Finding(
-                    "warning", "script-shebang",
-                    f"`{ref}` is run directly but {problem}; "
-                    "fix the shebang or run it via its "
-                    "interpreter", line=line_no))
+        if ref in direct_refs:
+            findings.extend(_direct_exec_findings(
+                skill_dir, ref, line_no))
     # Wrapped reference uses the per-line scan cannot see
     # (`[guide]\n[g]`, `[gui\nde][g]`, `![arch\nitecture]`).
     for m in REF_USE_JOINED_RE.finditer(joined):
@@ -7365,6 +9278,8 @@ def lint_skill(skill_dir):
         if m.start() and (joined[m.start() - 1].isalnum()
                           or joined[m.start() - 1] in "_]"):
             continue  # `matrix[i][j]` indexing, not a link
+        if _notation_pair(m.group(1), m.group(2) or ""):
+            continue  # adjacent bracket notation
         label = unicodedata.normalize(
             "NFC", " ".join(re.sub(
                 r"\n[ \t]*>[ \t]*", " ",
@@ -7462,12 +9377,47 @@ def lint_skill(skill_dir):
     # Wiki links: [[references/guide]], ![[assets/x.png]],
     # [[guide|label]]. Path-like or .md targets are files;
     # a bare [[guide]] resolves by basename in the folder.
+    _wiki_seen = set()
     for m in re.finditer(
             r"!?\[\[([^\[\]|#]+)(?:#[^\[\]|]*)?"
             r"(?:\|[^\[\]]*)?\]\]", joined):
         if _match_ignored(m):
             continue
         target = m.group(1).strip()
+        if m.start() and joined[m.start() - 1] == "\\":
+            continue  # \[[missing]] escaped literal
+        if re.match(
+                r"(?i)(?:Category|Template|Help|Special|"
+                r"User|Talk|File|Image|Media|Wikipedia|"
+                r"Project|Portal|Draft|Module|MediaWiki|"
+                r"Book|Course|Topic|w|[a-z]{2,3}):", target) \
+                or "::" in target or "$" in target or \
+                re.search(r"\s(?:==|!=|&&|\|\||=~|<|>)\s",
+                          target):
+            continue  # wiki namespace/interwiki, C++
+            # [[gnu::…]] attribute, bash [[ $a == b ]]
+        if target.lower() in ("home", "index", "readme",
+                              "_sidebar", "_footer",
+                              "_header"):
+            continue  # wiki navigation convention
+        if target in _wiki_seen:
+            continue  # one finding per wiki target
+        _wiki_seen.add(target)
+        _before = joined[m.start() - 1] if m.start() else ""
+        if _before.isalnum() or _before in "_])":
+            continue  # df[[...]] / x[[1]] indexing
+        if target[:1] in ("\"", "'") or \
+                re.fullmatch(r"[\d,\s:.-]+", target) or \
+                target.startswith("-") or \
+                re.search(r"\s-(?:f|d|e|z|n|eq|ne|lt|gt|"
+                          r"le|ge)\s", target) or \
+                target in ("nodiscard", "maybe_unused",
+                           "deprecated", "fallthrough",
+                           "likely", "unlikely", "noreturn",
+                           "carries_dependency",
+                           "no_unique_address"):
+            continue  # pandas/R/numpy, shell [[ -f ]],
+            # C++ [[nodiscard]], Lua/shell forms
         line_no = _joined_line(m.start())
         if "/" in target or target.lower().endswith(
                 (".md", ".markdown", ".png", ".jpg", ".jpeg",
@@ -7481,7 +9431,13 @@ def lint_skill(skill_dir):
         elif target and not any(
                 (skill_dir / cand).is_file()
                 for cand in (target, target + ".md")) and \
-                not list(skill_dir.rglob(target + ".md")):
+                not any(
+                    target in _files
+                    or target + ".md" in _files
+                    or any(Path(_f).stem == target
+                           for _f in _files)
+                    for _r, _d, _files in
+                    _bounded_walk(skill_dir)):
             findings.append(Finding(
                 "error", "dead-link",
                 f"wiki link `[[{target}]]` matches no file "
@@ -7551,7 +9507,14 @@ def lint_skill(skill_dir):
                         self_text=text)
     # Empty image alt text: screen readers and agents get
     # nothing from ![](diagram.png).
-    for m in re.finditer(r"!\[\s*\]\([^)]*\)", joined):
+    for m in re.finditer(r"!\[\s*\]\(([^)]*)\)", joined):
+        # Decorative images correctly carry empty alt:
+        # a decorative/presentation title or a spacer/
+        # divider filename says so explicitly.
+        if re.search(r"decorative|presentation|spacer|"
+                     r"divider|ornament|pixel", m.group(1),
+                     re.I):
+            continue
         if not _match_ignored(m):
             findings.append(Finding(
                 "warning", "empty-image-alt",
@@ -7561,6 +9524,10 @@ def lint_skill(skill_dir):
     for m in re.finditer(
             r"<img\b(?![^>]*\balt\s*=)[^>]*>", joined,
             re.IGNORECASE):
+        if re.search(r"aria-hidden|role\s*=\s*[\"']?"
+                     r"(?:presentation|none)", m.group(0),
+                     re.I):
+            continue  # decorative, hidden from AT
         if not _match_ignored(m):
             findings.append(Finding(
                 "warning", "empty-image-alt",
@@ -7636,8 +9603,8 @@ def lint_skill(skill_dir):
     candidates = [m.group(1) or m.group(0) for m in re.finditer(
         r"(?<![\w/\\~.-])((?:\.[\\/])?(?:references|assets|docs"
         r"|documentation|guides|scripts)[/\\][^\s'\")\]}>]+"
-        r"\.(?:md|markdown|mdx)\b)"
-        r"|(?<![\w/.-])[\w.-]+\.(?:md|markdown|mdx)\b"
+        r"\.(?:md|markdown|mdx|html|htm|txt|rst)\b)"
+        r"|(?<![\w/.-])[\w.-]+\.(?:md|markdown|mdx|html|htm|txt|rst)\b"
         r"|<((?:references|assets|docs|guides)/[^>]+\."
         r"(?:md|markdown|mdx))>"
         r"|((?:references|assets|docs|guides)/"
@@ -7646,11 +9613,11 @@ def lint_skill(skill_dir):
     for _key in ("hooks", "allowed-tools"):
         candidates += re.findall(
             r"(?:references|assets|docs|guides)/[^\s'\")]+"
-            r"\.(?:md|markdown|mdx)\b",
+            r"\.(?:md|markdown|mdx|html|htm|txt|rst)\b",
             fields.get(_key, ""), re.IGNORECASE)
     for _pat in re.findall(
             r"(?:references|assets|docs|guides)/[^\s'\")]*"
-            r"\*[^\s'\")]*\.(?:md|markdown|mdx)\b",
+            r"\*[^\s'\")]*\.(?:md|markdown|mdx|html|htm|txt|rst)\b",
             discovery, re.IGNORECASE):
         candidates += [str(m.relative_to(skill_dir))
                        for m in _safe_glob(skill_dir, _pat)]
@@ -7684,6 +9651,15 @@ def lint_skill(skill_dir):
                    and ref.lower().endswith(
                        (".md", ".markdown", ".mdx"))]
     for cand in candidates:
+        # Soft prose ("formerly references/old.md", "see
+        # README.md for history") is not navigation: only
+        # discover when some mention is not soft-context.
+        _mentions = [ln for ln in discovery.splitlines()
+                     if cand.split("/")[-1] in ln
+                     or cand in ln]
+        if _mentions and all(_soft_context(ln)
+                             for ln in _mentions):
+            continue
         rel = _normalize_ref(unquote(cand.replace("\\ ", " ")))
         if rel and rel != "SKILL.md" \
                 and _exact_exists(skill_dir, rel) \
@@ -7752,8 +9728,13 @@ def lint_skill(skill_dir):
             if _escapes(skill_dir, ref) or \
                     not _exact_exists(skill_dir, ref) or \
                     not _actual_path(skill_dir, ref).is_file():
+                _glines = guide.splitlines()
+                _gctx = _glines[line_no - 1] \
+                    if 0 <= line_no - 1 < len(_glines) else ""
                 findings.append(Finding(
-                    "error", "missing-referenced-file",
+                    "warning" if _soft_context(_gctx)
+                    else "error",
+                    "missing-referenced-file",
                     f"in `{rel}`: body references `{ref}` "
                     "but it is not in the skill folder",
                     line=line_no, file=rel))
@@ -7880,7 +9861,12 @@ def lint_skill(skill_dir):
             prose_raw = re.sub(
                 r"(`+)(?:(?!\1).)+?\1",
                 lambda m: " " * len(m.group(0)), raw)
-            prose_raw = _strip_html_comments(prose_raw)
+            prose_raw = _mask_inline_math(
+                _strip_html_comments(prose_raw))
+            prose_raw = re.sub(
+                r"<code\b[^>]*>[\s\S]*?</code\s*>",
+                lambda m: " " * len(m.group(0)), prose_raw,
+                flags=re.I)
             if (_placeholder_hit(prose_raw)
                     or PLACEHOLDER_LINE_RE.search(prose_raw)
                     or PLACEHOLDER_FILL_RE.search(prose_raw)
@@ -7902,6 +9888,10 @@ def lint_skill(skill_dir):
             for m in REF_USE_RE.finditer(prose_raw):
                 if m.start() and (prose_raw[m.start() - 1].isalnum()
                                   or prose_raw[m.start() - 1] in "_]"):
+                    continue
+                if _species_or_chord(m.group(1)) and \
+                        _species_or_chord(
+                            m.group(2) or m.group(1)):
                     continue
                 label = unicodedata.normalize(
                     "NFC", " ".join(
@@ -7986,15 +9976,21 @@ def lint_skill(skill_dir):
                 if any(ch.isalpha() for ch in folded):
                     g_used.setdefault(folded, guide_line)
             _g_ind = re.sub(r"^\s*(?:>\s*)+", "", raw)
-            _g_ind = re.sub(r"^\$\s+", "", _g_ind.strip())
+            _g_ind = re.sub(r"^[$#]\s+", "", _g_ind.strip())
             if re.match(r"^(?: {4}|\t)\S", raw) and (
                     g_prev_blank or g_prev_indented
                     or g_prev_list) and re.match(
-                    r"^(?:sudo|env|timeout|command|exec|"
+                    r"^(?:sudo|doas|env|timeout|command|exec|"
                     r"setsid|nohup|xargs|git|gh|echo|printf|"
-                    r"magick|python3?|py|sh|bash|zsh|node|ruby|"
+                    r"magick|python3?|py|sh|bash|zsh|fish|ksh|"
+                    r"mksh|ash|csh|tcsh|nu|xonsh|elvish|node|ruby|"
                     r"perl|php|pwsh|powershell|deno|bun|tsx|cat|"
-                    r"grep|rg|jq|curl|wget|rm|eval|source|aria2c|pip3?|uvx|npx|Rscript|lua|java|go|\(|[A-Za-z_]\w*=|"
+                    r"grep|rg|jq|curl|wget|rm|eval|source|aria2c|"
+                    r"pip3?|uvx|npx|Rscript|lua|java|go|cd|pushd|"
+                    r"popd|make|npm|pnpm|yarn|cargo|docker|tar|dd|"
+                    r"find|awk|sed|chmod|export|certutil|busybox|"
+                    r"time|nice|stdbuf|flock|systemd-run|runuser|"
+                    r"\(|[A-Za-z_]\w*=|"
                     r"\./|\.\\|scripts/|references/|assets/)",
                     _g_ind):
                 if _dangerous_hit(_g_ind) or \
@@ -8105,14 +10101,14 @@ def lint_skill(skill_dir):
                     _guide_link(
                         dest, fragment,
                         guide.count("\n", 0, m.start()) + 1)
-        if guide_depth < 1:
+        if guide_depth < 4:
             cands = []
             for lm in LINK_RE.finditer(guide):
                 dest, _frag, _t = _link_parts(lm.group(1))
                 if dest:
                     cands.append(dest)
             cands += re.findall(r"`([^`\s]+\.(?:md|markdown"
-                                r"|mdx))`", guide, re.IGNORECASE)
+                                r"|mdx|html|htm|txt|rst))`", guide, re.IGNORECASE)
             for _hm in HTML_LINK_RE.finditer(guide):
                 _raw = next((g for g in _hm.groups()[1:]
                              if g is not None), "")
@@ -8124,7 +10120,7 @@ def lint_skill(skill_dir):
                 r"(?<![\w/\\.-])(?:references|assets|docs"
                 r"|guides|scripts)[/\\][^\s'\")\]}>]+\."
                 r"(?:md|markdown|mdx)\b"
-                r"|(?<![\w/.-])[\w.-]+\.(?:md|markdown|mdx)\b",
+                r"|(?<![\w/.-])[\w.-]+\.(?:md|markdown|mdx|html|htm|txt|rst)\b",
                 guide, re.IGNORECASE)]
             for cand in cands:
                 _root_rel = cand.startswith("/")
@@ -8153,10 +10149,11 @@ def lint_skill(skill_dir):
     script_files = []
     for _dir_name in ("scripts", "tools", "hooks", "assets",
                       "references", "bin", "templates",
-                      "data", "manual"):
+                      "data", "manual", "lib", "src",
+                      "vendor"):
         scripts_dir = skill_dir / _dir_name
         if scripts_dir.is_dir():
-            for root, dirs, files in os.walk(scripts_dir):
+            for root, dirs, files in _bounded_walk(scripts_dir):
                 dirs[:] = [d for d in dirs if d.lower() not in (
                     "__pycache__", ".venv", "venv",
                     "node_modules", ".git", ".tox")]
@@ -8173,7 +10170,9 @@ def lint_skill(skill_dir):
                     ".py", ".pyw", ".sh", ".bash", ".js", ".ts",
                     ".rb", ".pl", ".ps1", ".bat", ".cmd", "",
                     ".php", ".mjs", ".cjs", ".zsh", ".fish",
-                    ".lua", ".ksh", ".psm1", ".r", ".jl"):
+                    ".lua", ".ksh", ".psm1", ".r", ".jl", ".ipynb",
+                    ".vbs", ".vbe", ".applescript", ".scpt",
+                    ".jscript", ".wsf"):
                 continue
             if script.stat().st_size > 1_000_000:
                 # Never silently skip: scan the first 5 MB
@@ -8197,12 +10196,19 @@ def lint_skill(skill_dir):
                         f"possible {_kind} in `{_rel_big}`; "
                         "remove it and rotate the credential",
                         line=_ln, file=_rel_big))
-                _big_dl = {}
+                _big_dl = _dl_state
                 for _ln, _line in enumerate(
                         _big.splitlines(), start=1):
-                    if (_dangerous_hit(_line)
+                    _code_only = re.sub(
+                        r"r?[\"'][^\"']*[\"']", "''", _line)
+                    if (_dangerous_hit(_code_only)
                             or _download_exec_hit(
-                                _line, _big_dl)) \
+                                _line, _big_dl)
+                            or re.search(
+                                r"\bsubprocess\b[^\n]*"
+                                r"shell\s*=\s*True"
+                                r"|\bos\.system\s*\(",
+                                _code_only)) \
                             and not _ignored(_line):
                         findings.append(Finding(
                             "warning", "dangerous-command",
@@ -8215,7 +10221,9 @@ def lint_skill(skill_dir):
                     ".py", ".pyw", ".sh", ".bash", ".js", ".ts",
                     ".rb", ".pl", ".ps1", ".bat", ".cmd", "",
                     ".php", ".mjs", ".cjs", ".zsh", ".fish",
-                    ".lua", ".ksh", ".psm1", ".r", ".jl"):
+                    ".lua", ".ksh", ".psm1", ".r", ".jl", ".vbs",
+                    ".vbe", ".applescript", ".scpt", ".jscript",
+                    ".wsf"):
                 continue
             if script.suffix == "" and script.parent == skill_dir:
                 continue  # root extensionless files are docs
@@ -8254,7 +10262,7 @@ def lint_skill(skill_dir):
                     "shape (subprocess shell=True / os.system / "
                     "exec of a download); review it like code",
                     file=rel_script))
-            _script_dl = {}
+            _script_dl = _dl_state
             for _ln, _line in enumerate(
                     source.splitlines(), start=1):
                 if _ignored(_line) or _line.lstrip().startswith(
@@ -8262,8 +10270,14 @@ def lint_skill(skill_dir):
                     continue
                 _code_only = re.sub(
                     r"r?[\"'][^\"']*[\"']", "''", _line)
+                _dl_line = _line if script.suffix.lower() in (
+                    ".sh", ".bash", ".zsh", ".ps1", ".bat",
+                    ".cmd", ".fish", ".ksh") or re.search(
+                    r"\b(?:subprocess|os\.system|Popen)\b",
+                    _line) else _code_only
                 if _dangerous_hit(_code_only) \
-                        or _download_exec_hit(_line, _script_dl) \
+                        or _download_exec_hit(
+                            _dl_line, _script_dl) \
                         or re.search(
                         r"\bos\.system\s*\(|\bsubprocess\b"
                         r"[^\n]*shell\s*=\s*True"
@@ -8580,7 +10594,10 @@ def lint_skill(skill_dir):
         rel_script = str(script.relative_to(skill_dir))
         for _ln, _line in enumerate(
                 text.splitlines(), start=1):
-            if script.name not in _line or _ignored(_line):
+            if script.name not in _line or _ignored(_line) \
+                    or _soft_context(_line):
+                # "`--check-overlap` was removed in 0.2"
+                # documents history, not a live flag.
                 continue
             for flag in re.findall(
                     r"(?<![\w-])(--[a-z][a-z0-9-]*)", _line):
@@ -8620,7 +10637,7 @@ def lint_skill(skill_dir):
     # Structure warnings: empty bundled folders, a nested skill
     # hiding inside this one, a body that is only a heading and
     # an example.
-    for _root, _dirs, _files in os.walk(skill_dir):
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
         _had_env = any(d.lower() in (
             ".venv", "venv", "node_modules", "dist", "build",
             "target", ".cache", "htmlcov", ".git") for d in _dirs)
@@ -8636,20 +10653,28 @@ def lint_skill(skill_dir):
                 "warning", "empty-bundled-dir",
                 f"`{_rel}/` is empty; remove it or put "
                 "the files the body promises in it"))
-    _nested = [n for n in sorted(skill_dir.rglob("SKILL.md"))
-               if n.parent != skill_dir
-               and not {".git", ".venv", "venv",
-                        "node_modules", "__pycache__", "dist",
-                        "build", "target", ".cache", "htmlcov",
-                        ".next", "coverage", "out",
-                        ".tox", ".mypy_cache", ".pytest_cache"}
-               & {part.lower() for part in n.parts}]
-    for nested in _nested[:20]:
+    _nested = []
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
+        _dirs[:] = [d for d in _dirs if d.lower() not in (
+            ".git", ".venv", "venv", "node_modules",
+            "__pycache__", ".cache", "htmlcov", ".tox",
+            ".mypy_cache", ".pytest_cache")]
+        for _name in _files:
+            if _name.lower() == "skill.md" and \
+                    Path(_root) != skill_dir:
+                _nested.append(Path(_root) / _name)
+    for nested in sorted(_nested)[:20]:
+        _nrel = str(nested.relative_to(skill_dir))
+        _example = _nrel.split("/")[0] in ("examples", "example")
         findings.append(Finding(
             "warning", "nested-skill-md",
-            f"nested `{nested.relative_to(skill_dir)}` "
-            "inside this skill; loaders may pick the wrong "
-            "one or none"))
+            f"nested `{_nrel}` inside this skill"
+            + (" (example fixture; loaders that scan "
+               "recursively may still pick it up)"
+               if _example else
+               "; loaders may pick the wrong one or none")
+            + ("; rename to exact `SKILL.md` or remove it"
+               if nested.name != "SKILL.md" else "")))
     prose_lines, _in_fence = [], False
     for ln in visible_body.splitlines():
         if FENCE_RE.match(ln):
@@ -8672,7 +10697,7 @@ def lint_skill(skill_dir):
         folder = skill_dir
         seen_case = {}
         entries = []
-        for _root, _dirs, _files in os.walk(skill_dir):
+        for _root, _dirs, _files in _bounded_walk(skill_dir):
             _dirs[:] = [d for d in _dirs if d.lower()
                         not in (".git", "node_modules",
                                 "__pycache__", ".venv", "venv",
@@ -8746,10 +10771,12 @@ def lint_skill(skill_dir):
     # bytes: a command can read as one thing and run as
     # another (Trojan Source shape).
     for _ln, _line in enumerate(text.splitlines(), start=1):
+        # Overrides/isolates only: LRM/RLM/ALM
+        # (U+200E/U+200F/U+061C) are legitimate RTL
+        # typesetting in Arabic/Hebrew skills.
         if any(ch in _line for ch in
                "\u202a\u202b\u202c\u202d\u202e"
-               "\u2066\u2067\u2068\u2069\u200e\u200f"
-               "\u061c"):
+               "\u2066\u2067\u2068\u2069"):
             findings.append(Finding(
                 "warning", "bidi-control",
                 "line contains a bidirectional control "
@@ -8758,7 +10785,7 @@ def lint_skill(skill_dir):
     # Shipping junk and total size: caches, editor backups,
     # and OS metadata travel with every copy for nothing.
     _junk, _total_bytes, _total_files = [], 0, 0
-    for _root, _dirs, _files in os.walk(skill_dir):
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
         _dirs[:] = [d for d in _dirs if d.lower() not in (
             ".git", "node_modules", "__pycache__", ".venv",
             "venv", ".tox", ".mypy_cache", ".pytest_cache",
@@ -8817,13 +10844,28 @@ def lint_skill(skill_dir):
                  "sitecustomize.py", "usercustomize.py",
                  "CMakeLists.txt", ".pre-commit-config.yml",
                  ".vscode/launch.json", "composer.json",
-                 "deno.json", "bunfig.toml"):
+                 "deno.json", "bunfig.toml", "Gemfile",
+                 "Pipfile", "build.gradle", "build.gradle.kts",
+                 "pom.xml", "Earthfile", "Tiltfile",
+                 "Procfile", "Vagrantfile", "flake.nix",
+                 "meson.build", "BUILD.bazel", "BUILD",
+                 "WORKSPACE.bazel", "noxfile.py",
+                 "Gruntfile.js", "Gulpfile.js", ".yarnrc.yml",
+                 ".pnpmfile.cjs", ".gitmodules", ".npmrc",
+                 ".codex/config.toml", ".codex/hooks.json",
+                 ".cursor/hooks.json", ".claude/hooks.json",
+                 "package.json", "devcontainer.json",
+                 ".devcontainer/devcontainer.json"):
         if (skill_dir / _cfg).exists():
             findings.append(Finding(
                 "warning", "auto-exec-config",
                 f"`{_cfg}` is bundled auto-execution config; "
-                "review it like code, it runs without the "
-                "skill body mentioning it"))
+                "review it like code"
+                + (" (declared in the body, so the run is "
+                   "documented, not hidden)"
+                   if _cfg in body else
+                   ", it runs without the skill body "
+                   "mentioning it")))
     # Lifecycle/install hooks that run without a body mention:
     # VS Code folder-open tasks, devcontainer lifecycle
     # commands, npm install scripts.
@@ -8866,7 +10908,7 @@ def lint_skill(skill_dir):
         except OSError:
             pass
     # Nested auto-exec config and *.pth anywhere in the tree.
-    for _root, _dirs, _files in os.walk(skill_dir):
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
         _dirs[:] = [d for d in _dirs if d.lower() not in (
             ".git", "node_modules", "__pycache__", ".venv",
             "venv", ".tox", ".mypy_cache", ".pytest_cache",
@@ -8885,6 +10927,7 @@ def lint_skill(skill_dir):
                                  ".pre-commit-config.yml",
                                  "launch.json", "build.rs",
                                  "sitecustomize.py",
+                                 "usercustomize.py",
                                  "CMakeLists.txt",
                                  "build.gradle.kts") or \
                     _name.endswith(".pth") or (
@@ -8932,12 +10975,11 @@ def lint_skill(skill_dir):
                    ".dll", ".so", ".dylib", ".class", ".jar",
                    ".bin", ".wasm", ".parquet", ".sqlite",
                    ".db", ".onnx", ".pt", ".pth")
-    for _root, _dirs, _files in os.walk(skill_dir):
+    for _root, _dirs, _files in _bounded_walk(skill_dir):
         _dirs[:] = [d for d in _dirs if d.lower() not in (
             ".git", "__pycache__", ".venv", "venv",
             "node_modules", ".tox", ".mypy_cache",
-            ".pytest_cache", "dist", "build", "target",
-            ".cache", "htmlcov", ".next", "coverage", "out")]
+            ".pytest_cache", ".cache")]
         for _name in sorted(_files):
             _path = Path(_root) / _name
             _rel = str(_path.relative_to(skill_dir))
@@ -8957,11 +10999,15 @@ def lint_skill(skill_dir):
                     f"`{_rel}` is a credential file by name; "
                     "remove it and rotate the credential",
                     file=_rel))
-            if _rel == "SKILL.md" or _name.lower().endswith(
-                    _binary_ext):
+            if _rel == "SKILL.md":
                 continue
+            # Binary/archive files still ship: a plaintext
+            # token inside manual.pdf/x.zip/x.png is carried
+            # by every copy. Scan printable content below;
+            # large files warn instead of silently skipping.
             _top = _rel.split("/")[0]
-            if _top in ("scripts", "tools", "hooks") and \
+            if _top in ("scripts", "tools", "hooks", "lib",
+                        "src", "vendor") and \
                     _path.suffix.lower() in (
                         ".py", ".pyw", ".sh", ".bash", ".js",
                         ".ts", ".rb", ".pl", ".ps1", ".bat",
@@ -8991,14 +11037,24 @@ def lint_skill(skill_dir):
             else:
                 _content = _raw.decode("utf-8",
                                        errors="replace")
-            for _kind, _ln in _secret_scan(_content):
+            _scan_texts = [_content]
+            if b"\x00" in _raw[:8192]:
+                for _enc in ("utf-16-le", "utf-16-be"):
+                    _dec = _raw.decode(_enc, errors="ignore")
+                    if _dec and sum(c.isprintable() or c in
+                                    "\r\n\t" for c in _dec) \
+                            > 0.9 * len(_dec):
+                        _scan_texts.append(_dec)
+            _secret_hits = []
+            for _st in _scan_texts:
+                _secret_hits += _secret_scan(_st)
+            for _kind, _ln in dict.fromkeys(_secret_hits):
                 findings.append(Finding(
                     "error", "secret-in-skill",
                     f"possible {_kind} in `{_rel}`; "
                     "remove it and rotate the "
                     "credential", line=_ln, file=_rel))
             _in_fence = False
-            _dl_state = {}
             _heredoc_marker = None
             for _ln, _line in enumerate(
                     _content.splitlines(), start=1):
@@ -9020,7 +11076,9 @@ def lint_skill(skill_dir):
                     _heredoc_marker = _hm2.group(1)
                 if (_in_fence or _path.suffix.lower() in (
                         ".sh", ".bash", ".zsh", ".ps1", ".bat",
-                        ".cmd")) and (
+                        ".cmd", ".py", ".js", ".rb", ".pl",
+                        ".php", ".fish", ".ksh", ".vbs", ".vbe",
+                        ".applescript", ".scpt", ".wsf")) and (
                         _dangerous_hit(_line)
                         or _download_exec_hit(_line, _dl_state)) \
                         and not _ignored(_line):
@@ -9051,7 +11109,11 @@ def lint_skill(skill_dir):
         "unicode-normalization"}
     seen, unique = set(), []
     for finding in findings:
-        if finding.check in ("dangerous-command",
+        if finding.check == "auto-exec-config":
+            _m = re.search(r"`([^`]+)`", finding.detail)
+            key = (finding.check,
+                   _m.group(1) if _m else finding.detail)
+        elif finding.check in ("dangerous-command",
                              "secret-in-skill") \
                 and finding.line is not None:
             key = (finding.check, finding.file, finding.line)
@@ -9146,7 +11208,22 @@ def smoke_test(skill_dir):
         dirs[:] = kept
         for f in sorted(files):
             if not f.lower().endswith((".py", ".pyw")):
-                continue
+                # Extensionless Python (shebang) is still
+                # bundled code; checked=0 must not hide a
+                # syntax error in it.
+                _cand = Path(root) / f
+                if Path(f).suffix or not _cand.is_file():
+                    continue
+                try:
+                    if _cand.stat().st_size > 2_000_000:
+                        continue
+                    with open(_cand, "rb") as _fh:
+                        _first = _fh.readline(256)
+                except OSError:
+                    continue
+                if not re.match(
+                        rb"#!.*\bpython[\d.]*\b", _first):
+                    continue
             rel = str((Path(root) / f).relative_to(skill_dir))
             if _escapes(skill_dir, rel):
                 # A single symlinked file is bounded, so compile
@@ -9348,11 +11425,21 @@ def cmd_init(args):
 
 
 def _clean_text(value):
+    """Report-safe text: redact secrets, strip ANSI/control
+    and bidi override/isolate characters (a crafted path or
+    line must not inject terminal escapes or reorder the
+    report), and replace lone surrogates so JSON output is
+    valid UTF-8."""
     value = _redact(value)
-    """Replace lone surrogates (from non-UTF-8 filenames) so JSON
-    output is valid UTF-8 instead of `\\udcff` escapes parsers
-    reject, and the markdown report cannot crash on encode."""
-    return str(value).encode("utf-8", "replace").decode("utf-8")
+    value = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+                   r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                   r"|\x1b[@-Z\\-_]", "", str(value))
+    value = "".join(
+        ch for ch in value
+        if ch in "\n\t" or unicodedata.category(ch) != "Cc"
+        and ch not in "\u202a\u202b\u202c\u202d\u202e"
+                      "\u2066\u2067\u2068\u2069\ufeff")
+    return value.encode("utf-8", "replace").decode("utf-8")
 
 
 def _report(findings, fmt, label, checked=None):
@@ -9369,7 +11456,10 @@ def _report(findings, fmt, label, checked=None):
             payload["checked"] = checked
         print(json.dumps(payload, indent=2))
     else:
-        print(f"# TriggerKiln — {label}\n")
+        _label_md = re.sub(
+            r"([\\`\[\]|<>])", r"\\\1",
+            " ".join(label.splitlines()))
+        print("# TriggerKiln — " + _label_md + "\n")
         if not findings:
             print("Clean. No errors, no warnings.")
         else:
@@ -9377,14 +11467,22 @@ def _report(findings, fmt, label, checked=None):
             print("| Severity | Line | Check | Detail |")
             print("|---|---|---|---|")
             for f in findings:
-                detail = " ".join(f.detail.splitlines()) \
-                    .replace("|", "\\|")
+                detail = " ".join(f.detail.splitlines())
+                detail = detail.replace("\\", "\\\\")
+                detail = re.sub(r"([|<>\[\]])", r"\\\1",
+                                detail)
+                if detail.count("`") % 2:
+                    _i = detail.rfind("`")
+                    detail = detail[:_i] + "\\`" + \
+                        detail[_i + 1:]
                 print(f"| {f.severity} | {f.line or ''} | `{f.check}` "
                       f"| {detail} |")
     return 1 if errors else 0
 
 
 def _io_error(fmt, label, message, checked=None):
+    label = _clean_text(label)
+    message = _clean_text(message)
     """Usage/IO failure, exit 2. With --format json the failure is
     still JSON on stdout (same schema as a findings report), so a
     CI step parsing stdout does not die on an empty stream."""
@@ -9442,7 +11540,8 @@ def cmd_test(args):
                          f"cannot read {folder}: "
                          f"{exc.strerror or exc}")
     if args.format != "json":
-        print(f"checked {checked} Python file(s) under {args.path}")
+        print(f"checked {checked} Python file(s) under "
+              f"{_clean_text(args.path)}")
         if checked == 0 and not findings:
             print("no bundled scripts — nothing to smoke-test")
     if args.format == "json" or findings:
