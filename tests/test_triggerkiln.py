@@ -1015,6 +1015,108 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertFalse((victim / "SKILL.md").exists())
 
+    def test_html_destination_attributes_are_checked(self):
+        # Must-flag: form action/formaction, quotation cite,
+        # table background, img longdesc to missing files.
+        # Must-stay-clean: existing/external/empty/fragment
+        # values, and the same attributes on a <div> (framework
+        # state, not navigation).
+        text = GOOD.format(name="my-skill") + (
+            "\n<form action=\"references/submit.md\"></form> "
+            "<button formaction=\"references/go.md\">go</button> "
+            "<blockquote cite=\"references/source.md\">q</blockquote> "
+            "<q cite=\"references/s2.md\">x</q> "
+            "<table background=\"assets/bg.png\"></table> "
+            "<img src=\"assets/ok.png\" "
+            "longdesc=\"references/desc.md\">\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=text)
+            (folder / "assets").mkdir()
+            (folder / "assets" / "ok.png").write_bytes(b"x")
+            found = [f for f in triggerkiln.lint_skill(folder)
+                     if f.check == "dead-link"]
+            self.assertEqual(len(found), 6)
+        clean = GOOD.format(name="my-skill") + (
+            "\n<form action=\"references/guide.md\"></form> "
+            "<form action=\"https://example.com/submit\"></form> "
+            "<form action=\"\"></form> "
+            "<form action=\"#submit\"></form> "
+            "<q cite=\"https://example.com/s\">x</q> "
+            "<div action=\"references/gone.md\" "
+            "cite=\"references/gone.md\"></div>\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text("x")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_wrapped_and_shortcut_image_references(self):
+        # Must-flag: wrapped reference uses and a shortcut image
+        # with no definition. Must-stay-clean: the same forms
+        # defined (including a definition inside a list item),
+        # a space-separated pair, and a paragraph break.
+        bad = GOOD.format(name="my-skill") + (
+            "\nSee [guide]\n[g] and [gui\nde][h].\n\n"
+            "Diagram: ![architecture] here.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            found = [f for f in triggerkiln.lint_skill(
+                make_skill(tmp, text=bad))
+                if f.check == "undefined-reference"]
+            self.assertEqual(len(found), 3)
+        clean = GOOD.format(name="my-skill") + (
+            "\nSee [guide]\n[g]. Diagram: ![architecture]. "
+            "Pair [guide] [g] and break [guide]\n\n[g].\n\n"
+            "- [g]: references/guide.md\n"
+            "1. [architecture]: assets/arch.png\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text("x")
+            (folder / "assets").mkdir()
+            (folder / "assets" / "arch.png").write_bytes(b"x")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        # A list-item definition pointing at a missing file is
+        # still a dead link, not silently registered-and-ignored.
+        dead = GOOD.format(name="my-skill") + (
+            "\nSee [guide][g].\n\n- [g]: references/gone.md\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("dead-link", checks(
+                triggerkiln.lint_skill(make_skill(tmp, text=dead))))
+
+    def test_template_destinations_and_nested_parens(self):
+        # Must-stay-clean: template/alternation destinations are
+        # filled in at render time, not dead files.
+        clean = GOOD.format(name="my-skill") + (
+            "\n[a](<%= url %>) [b]({url}) [c](%GUIDE_URL%) "
+            "[d]($GUIDE_URL) [e](references/{a,b}.md) "
+            "[f](references/a.md|references/b.md) "
+            "<a href=\"{url}\">g</a> [h][h]\n\n"
+            "[h]: {guide_url}\n\n"
+            "Run `scripts/a.py|scripts/b.py`.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(triggerkiln.lint_skill(
+                make_skill(tmp, text=clean)), [])
+        # Must-flag: a two-level-parenthesis destination that is
+        # missing; the same destination existing stays clean.
+        # The same dead target three times on one line is one
+        # finding, not three.
+        bad = GOOD.format(name="my-skill") + (
+            "\n[guide](references/a(b(c)).md) "
+            "[x](references/gone.md) [y](references/gone.md) "
+            "[z](references/gone.md)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            found = [f for f in triggerkiln.lint_skill(
+                make_skill(tmp, text=bad))
+                if f.check == "dead-link"]
+            self.assertEqual(len(found), 2)
+        ok = GOOD.format(name="my-skill") + (
+            "\n[guide](references/a(b(c)).md \"Title\")\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=ok)
+            (folder / "references").mkdir()
+            (folder / "references" / "a(b(c)).md").write_text("x")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
                    / "triggerkiln.py")

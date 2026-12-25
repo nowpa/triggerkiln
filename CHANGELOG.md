@@ -1,11 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 — 2026-12-25
 
+- Tag-specific HTML destinations are existence-checked like
+  `<a href>`: `<form action>`, `<button formaction>`,
+  `<blockquote cite>` / `<q cite>` / `<del cite>` / `<ins cite>`,
+  table `background=`, and `longdesc=`. The same attribute on a
+  `<div>` is framework state, not navigation, and an empty or
+  pure-fragment form action (submit to this page) stays clean.
+- Wrapped reference uses are checked: `[guide]` / `[g]` split
+  across lines (including inside a blockquote) and a shortcut
+  image `![alt]` with no definition are `undefined-reference`
+  errors instead of linting clean. A definition inside a list
+  item (`- [g]: references/guide.md`, numbered too) registers
+  document-wide as CommonMark renders it, instead of
+  false-positiving as undefined — and its destination is still
+  checked.
+- Template destinations stay clean: `{url}`, `<%= url %>`,
+  `%GUIDE_URL%`, `$GUIDE_URL`, brace/alternation forms
+  (`references/{a,b}.md`, `scripts/a.py|scripts/b.py`) are filled
+  in at render time, not dead files.
+- Two-level-parenthesis destinations
+  (`references/a(b(c)).md`) are checked instead of truncating at
+  the first `)` and linting clean.
+- The same finding repeated on one line is reported once;
+  different lines stay separate.
 - Repository infrastructure: code of conduct and support guide;
   CI now runs once per pull request instead of duplicating push and
   pull-request runs, with job timeouts and checkout credentials not
   persisted; Dependabot groups minor/patch action updates.
+- Tests: 72.
 
 ## 0.2.3 — 2026-12-25
 

@@ -23,27 +23,46 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-# Inline destinations may contain one level of balanced parentheses
-# (`references/my(1).md`); stopping at the first `)` truncates them.
+# Inline destinations may contain two levels of balanced parentheses
+# (`references/a(b(c)).md`); stopping at the first `)` truncates
+# them and the dead link lints clean.
 LINK_RE = re.compile(
     # Link text may nest one bracket level (`[a [b] c](x.md)`);
     # the destination is tokenised so an escaped `\)` or `\ `
     # does not end/truncate it, and may sit on the next line.
     r"(?<!\\)!?\[(?:[^\[\]]|\[[^\]]*\]){0,500}\]"
-    r"\(\s*((?:\\.|[^()\\]|\((?:\\.|[^()\\])*\))*?)\s*\)",
+    r"\(\s*((?:\\.|[^()\\]"
+    r"|\((?:\\.|[^()\\]|\((?:\\.|[^()\\])*\))*\))*?)\s*\)",
     re.DOTALL)
 # [![alt](img.png)](page.md): the outer destination is navigation too.
 OUTER_LINK_RE = re.compile(
     r"(?<!\\)\[!\[[^\]]{0,500}\]\([^()]*\)\]\(([^()]*)\)")
 # Reference-style links: `[guide][g]` / `[guide][]` / `[guide]`, with
 # the destination on a `[g]: references/guide.md` definition line.
+# Definitions may sit inside block containers (`- [g]: …`,
+# `> - [g]: …`, `1. [g]: …`): CommonMark still registers them
+# document-wide, so missing them false-positives undefined-ref.
 REF_DEF_RE = re.compile(
-    r"^\s*(?:>\s*)?\[([^\]]{1,200})\]:[ \t]*(<[^>]+>|\S+)?[ \t]*(.*)$")
+    r"^\s*(?:>\s*)*(?:(?:[-*+]|\d{1,9}[.)])\s+)?"
+    r"\[([^\]]{1,200})\]:[ \t]*(<[^>]+>|\S+)?[ \t]*(.*)$")
 REF_USE_RE = re.compile(r"(?<!\\)!?\[([^\]]{0,500})\]\[([^\]]{0,200})\]")
+# A reference use may wrap: `[guide]\n[g]`, `[gui\nde][g]`. The
+# per-line scan cannot see those; this joined scan supplements it
+# (no blank line inside — that ends the paragraph/link).
+REF_USE_JOINED_RE = re.compile(
+    r"(?<!\\)!?\[((?:[^\[\]\n]|\n(?![ \t]*\n)){0,500})\]"
+    r"(?:[ \t]*\n[ \t]*(?:>[ \t]*)*)?"
+    r"\[((?:[^\]\n]|\n(?![ \t]*\n)){0,200})\]")
 SHORTCUT_REF_RE = re.compile(r"(?<!\\)!?\[([^\]]{1,500})\](?![\[(])")
+# `![alt]` with no definition renders as literal text, like
+# `[guide][g]` — the `!` makes the intent unambiguous, unlike a
+# bare shortcut `[guide]` which is ordinary prose. `![alt]:` is a
+# definition line, not a use.
+SHORTCUT_IMAGE_RE = re.compile(
+    r"(?<!\\)!\[([^\]]{1,500})\](?![\[(]:)")
 # Skills also embed raw HTML; an <a href> / <img src> is navigation
 # the agent follows just like a Markdown link.
 HTML_LINK_RE = re.compile(
@@ -62,6 +81,25 @@ OBJECT_DATA_RE = re.compile(
     r"\sdata\s*=\s*"
     r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
     re.IGNORECASE | re.DOTALL)
+# Destinations that only count on their own tag: a form's action,
+# a button's formaction, a quotation's cite, a table's background,
+# an image's longdesc. The same attribute on a <div> is framework
+# state, not navigation — like `data=` off <object>.
+HTML_DEST_RE = re.compile(
+    r"<(form|button|input|blockquote|q|del|ins|body|table|td|th"
+    r"|img|frame|iframe)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*?"
+    r"\s(action|formaction|cite|background|longdesc)\s*=\s*"
+    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE | re.DOTALL)
+HTML_DEST_ATTRS = {
+    "form": {"action"}, "button": {"formaction"},
+    "input": {"formaction"},
+    "blockquote": {"cite"}, "q": {"cite"}, "del": {"cite"},
+    "ins": {"cite"}, "body": {"background"},
+    "table": {"background"}, "td": {"background"},
+    "th": {"background"}, "img": {"longdesc"},
+    "frame": {"longdesc"}, "iframe": {"longdesc"},
+}
 # Fenced code blocks: ``` or ~~~, any length >= 3. A four-backtick
 # fence exists precisely to show triple-backtick examples inside it.
 # Fences may sit inside nested lists (4+ spaces) or blockquotes.
@@ -566,7 +604,7 @@ def _normalize_ref(ref):
     ref = re.sub(r"\?[^/]*=.*$", "", ref)
     ref = re.sub(r":\d+(?:-\d+)?(?::\d+)?$", "", ref).rstrip(".,;:")
     if (not ref or ref.endswith("/") or "..." in ref
-            or any(ch in ref for ch in "<>{}$")
+            or any(ch in ref for ch in "<>{}$|")
             or "%s" in ref or "%d" in ref):
         return None
     return ref
@@ -654,8 +692,16 @@ def _check_link(skill_dir, target, line, findings, fragment="",
         return
     if target.startswith("//"):
         return
-    if any(tok in target for tok in ("${", "{{", "{%", "<", ">")):
-        return  # template expression, filled in at render time
+    if any(tok in target for tok in ("${", "{{", "{%", "<%", "%>",
+                                     "<", ">", "{", "}", "|")):
+        return  # template/alternation, filled in at render time:
+        # `{url}`, `<%= url %>`, `references/{a,b}.md`,
+        # `references/a.md|references/b.md`
+    if re.match(r"%[=#-]", target) \
+            or (target.startswith("%") and target.endswith("%")) \
+            or re.search(r"%[A-Za-z_]\w*%", target) \
+            or re.match(r"\$[A-Za-z_]\w*(?:/|$)", target):
+        return  # `%GUIDE_URL%` / `$GUIDE_URL` placeholder
     if re.match(r"^[A-Za-z]:[\\/]", target) or target.startswith("\\\\"):
         # C:\\… / UNC: an absolute Windows path, not a URL scheme —
         # it will not travel with the skill.
@@ -1108,7 +1154,8 @@ def lint_skill(skill_dir):
         # is a finished link, not a placeholder.
         placeholder_prose = re.sub(r"\]\([^)]*\)", "]()", prose)
         placeholder_prose = re.sub(
-            r"^\s*(?:>\s*)?\[[^\]]+\]:.*$", "", placeholder_prose)
+            r"^\s*(?:>\s*)*(?:(?:[-*+]|\d{1,9}[.)])\s+)?"
+            r"\[[^\]]+\]:.*$", "", placeholder_prose)
         angle = []
         for am in ANGLE_PLACEHOLDER_RE.finditer(placeholder_prose):
             m = am.group(1)
@@ -1168,6 +1215,11 @@ def lint_skill(skill_dir):
                 if not label.startswith("^"):
                     folded = " ".join(label.split()).casefold()
                     ref_used.add(folded)
+                    line_labels.add(folded)
+            for label in SHORTCUT_IMAGE_RE.findall(prose):
+                folded = " ".join(label.split()).casefold()
+                if any(ch.isalpha() for ch in folded):
+                    ref_explicit.setdefault(folded, i)
                     line_labels.add(folded)
             if "triggerkiln:ignore" in raw_line:
                 ref_ignored |= line_labels
@@ -1323,6 +1375,61 @@ def lint_skill(skill_dir):
                 f"`./{ref}` is run directly but is not "
                 "executable; chmod +x it or run it via python3",
                 line=line_no))
+    # Wrapped reference uses the per-line scan cannot see
+    # (`[guide]\n[g]`, `[gui\nde][g]`, `![arch\nitecture]`).
+    for m in REF_USE_JOINED_RE.finditer(joined):
+        if m.start() and (joined[m.start() - 1].isalnum()
+                          or joined[m.start() - 1] in "_]"):
+            continue  # `matrix[i][j]` indexing, not a link
+        label = " ".join(re.sub(
+            r"\n[ \t]*>[ \t]*", " ",
+            m.group(2) or m.group(1)).split()).casefold()
+        if not label or not any(ch.isalpha() for ch in label):
+            continue
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        end_line = html_chunks[joined[:m.end()].count("\n")][0] \
+            if html_chunks else 1
+        if _line_ignored(line_no) or _line_ignored(end_line):
+            if label not in ref_explicit:
+                ref_ignored.add(label)
+            continue
+        ref_used.add(label)
+        ref_explicit.setdefault(label, line_no)
+    for m in re.finditer(
+            r"(?<!\\)!\[((?:[^\]\n]|\n(?![ \t]*\n)){1,500})\]"
+            r"(?![\[(]:)", joined):
+        label = " ".join(re.sub(
+            r"\n[ \t]*>[ \t]*", " ", m.group(1)).split()).casefold()
+        if not any(ch.isalpha() for ch in label):
+            continue
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        if _line_ignored(line_no):
+            if label not in ref_explicit:
+                ref_ignored.add(label)
+            continue
+        ref_used.add(label)
+        ref_explicit.setdefault(label, line_no)
+    # Tag-specific HTML destinations (form action, cite, …).
+    # Empty / pure-fragment values submit to / cite this page
+    # itself (`<form action="">` is legal), not a dead file.
+    for m in HTML_DEST_RE.finditer(joined):
+        tag, attr = m.group(1).lower(), m.group(2).lower()
+        if attr not in HTML_DEST_ATTRS.get(tag, set()):
+            continue
+        raw_target = next(
+            (g for g in m.groups()[2:] if g is not None), "")
+        line_no = html_chunks[joined[:m.start()].count("\n")][0] \
+            if html_chunks else 1
+        if _line_ignored(line_no) or not raw_target.strip():
+            continue
+        dest, fragment, _ = _link_parts(
+            html.unescape(raw_target), split_title=False)
+        if not dest:
+            continue
+        _check_link(skill_dir, dest, line_no, findings,
+                    fragment=fragment, self_text=text)
     # A reference definition nobody uses is not navigation; one that
     # is used points the agent at its destination exactly like an
     # inline link, so it gets the same checks (reported at the
@@ -1347,7 +1454,16 @@ def lint_skill(skill_dir):
             f"reference link `[{label}]` has no definition; "
             "add a `[label]: path` line or use an inline link",
             line=ref_explicit[label]))
-    return findings
+    # The same dead target named three times on one line is one
+    # fix, not three findings; different lines stay separate.
+    seen, unique = set(), []
+    for finding in findings:
+        key = (finding.severity, finding.check, finding.detail,
+               finding.line)
+        if key not in seen:
+            seen.add(key)
+            unique.append(finding)
+    return unique
 
 
 def smoke_test(skill_dir):

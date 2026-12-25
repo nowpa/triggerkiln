@@ -73,9 +73,15 @@ and rejects names agents cannot match. The generated skeleton passes
   hyphens, ≤64 chars) matching the folder name (mismatch is a warning)
 - `description` present, 40–1024 chars (over 1024 is a warning), and says *when* to use the
   skill — that text is the trigger
-- every relative link — inline, reference-style (`[guide][g]` with a
-  `[g]: …` definition), or raw HTML (`<a href>`, `<img src>`,
-  `<object data>`) — and a `#fragment` that matches no heading in
+- every relative link — inline (including two-level-parenthesis
+  destinations like `references/a(b(c)).md`), reference-style
+  (`[guide][g]` with a `[g]: …` definition, even wrapped across
+  lines or defined inside a list item; a shortcut image `![alt]`
+  with no definition is an error, while template destinations
+  like `{url}`, `<%= url %>`, `%GUIDE_URL%` are filled in at
+  render time and stay clean), or raw HTML (`<a href>`,
+  `<img src>`, `<object data>`, `<form action>`,
+  `<blockquote cite>`) — and a `#fragment` that matches no heading in
   the Markdown file it points into (or in `SKILL.md` itself) warns
   instead of silently landing at the top; and
   every `` `scripts/…` `` / `` `references/…` `` / `` `assets/…` ``
@@ -141,6 +147,11 @@ findings.
   `tools/` is not a skill-spec folder, so flagging them would
   train users to ignore the linter. Backticks or a command fence
   are the "this file is bundled" signal.
+- A citation-style `[Doe][jones]` with no `[jones]: …` definition
+  is reported as an undefined reference, because in Markdown that
+  is what it renders as; append `triggerkiln:ignore` to the line
+  if the brackets are prose. The same dead target repeated on one
+  line is reported once.
 - Not a spec-conformance validator: name/folder mismatch and an
   over-1024 description are warnings here, unknown frontmatter keys
   warn instead of failing. For strict
@@ -166,7 +177,7 @@ trigger, and do its links still work?" — they compose, not compete.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 69 tests
+python3 -m unittest discover -s tests   # 72 tests
 ```
 
 ## License
