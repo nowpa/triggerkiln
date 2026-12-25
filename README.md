@@ -39,7 +39,9 @@ python3 triggerkiln.py lint examples/broken-skill
 ```
 
 Exit code is `1` when errors are found, `0` when clean, `2` on usage
-or IO errors — drop it in CI or a pre-commit hook so broken skills
+or IO errors (with `--format json` that failure is still JSON on
+stdout, in the same findings schema) — drop it in CI or a pre-commit
+hook so broken skills
 never ship. Prefer not to clone? Each
 [release](https://github.com/nowpa/triggerkiln/releases) attaches a
 zip plus its `.sha256` checksum.
@@ -91,16 +93,25 @@ and rejects names agents cannot match. The generated skeleton passes
   `C:\…` absolute paths warn, a `[guide][g]` reference with no
   `[g]: …` definition is an error, and a `scripts/…` path inside a
   shell fence (```` ```bash ````, ```` ```sh ````, …) must exist
-  because the agent will run it — but a comment, an `echo` string,
-  an existence-guarded optional file, or a path under another root
-  (`${PROJECT_ROOT}/scripts/…`) is not a bundled reference, and
-  non-shell fences (```` ```python ````, ```` ```json ````, no
-  language) showing a path are examples, not commands. Append
-  `triggerkiln:ignore` to a line to exempt it from every check.
+  because the agent will run it — including the bare filename after
+  `cd scripts && python3 gone.py` (same line or later fence lines),
+  `python3 -m scripts.gone` (module file or package; `-m scripts`
+  needs `scripts/__main__.py`), and a subshell run
+  `(scripts/gone.py)` — but a comment, an `echo` string, an
+  existence-guarded optional file, a path under another root
+  (`${PROJECT_ROOT}/scripts/…`, or any `scripts/…` after
+  `cd /tmp`), and a file the command creates (`> scripts/out.txt`,
+  `mkdir scripts/sub`, the destination of `cp`, `rm -f` cleanup)
+  is not a bundled reference, and non-shell fences
+  (```` ```python ````, ```` ```json ````, no language) showing a
+  path are examples, not commands. Append `triggerkiln:ignore` to a
+  line to exempt it from every check.
 - no leftover `TODO` / placeholder text — including in a link
   title (`[guide](references/guide.md "TODO: fill")`); append
   `triggerkiln:ignore` to a line to exempt it — at least one
-  copyable code example, a non-empty body, and a body under 500
+  copyable code example (an empty, whitespace-only, or
+  comment-only fence and an empty `<pre>` do not count), a
+  non-empty body, and a body under 500
   lines (move the rest to
   `references/`)
 
@@ -177,7 +188,7 @@ trigger, and do its links still work?" — they compose, not compete.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 72 tests
+python3 -m unittest discover -s tests   # 77 tests
 ```
 
 ## License

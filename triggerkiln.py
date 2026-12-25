@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Inline destinations may contain two levels of balanced parentheses
@@ -632,43 +632,436 @@ def _exact_exists(skill_dir, target):
     return cur.exists()
 
 
-def _command_refs(line, absolute=False):
+_BUNDLED_DIRS = ("scripts", "references", "assets")
+_OTHER_CWD = "\x00other"
+
+
+def _split_shell(line):
+    """Split a command line on &&, ||, ;, | outside quotes.
+    Returns [(segment, operator_before), ...]."""
+    parts, buf, quote, op = [], [], None, None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote and (quote == "'" or i == 0
+                                or line[i - 1] != "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        two = line[i:i + 2]
+        if two in ("&&", "||"):
+            parts.append(("".join(buf), op))
+            buf, op = [], two
+            i += 2
+            continue
+        if ch in ";|":
+            parts.append(("".join(buf), op))
+            buf, op = [], ch
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append(("".join(buf), op))
+    return parts
+
+
+def _tokens(segment):
+    return [t.strip("\"'") for t in re.findall(
+        r'"[^"]*"|\'[^\']*\'|\S+', segment)]
+
+
+def _command_tokens(segment):
+    """Tokens with wrappers that do not change what runs removed:
+    subshell/group parens, env assignments, sudo/time/xargs,
+    `uv run`-style prefixes."""
+    toks = _tokens(segment.strip().lstrip("({! \t"))
+    changed = True
+    while changed and toks:
+        changed = False
+        head = toks[0].rstrip(")}")
+        if re.match(r"^[A-Za-z_]\w*=", head) or head in (
+                "sudo", "time", "command", "nice", "nohup", "env",
+                "builtin", "exec"):
+            toks, changed = toks[1:], True
+        elif head == "xargs":
+            toks = toks[1:]
+            while toks and toks[0].startswith("-"):
+                flag = toks.pop(0)
+                if flag in ("-n", "-P", "-L", "-s", "-E", "-a") \
+                        and toks:
+                    toks.pop(0)
+            changed = True
+        elif head in ("uv", "poetry", "pipenv") \
+                and len(toks) > 1 and toks[1] == "run":
+            toks, changed = toks[2:], True
+    return toks
+
+
+def _resolve_cwd(cwd, target):
+    """Working directory after `cd target`, as a bundled relative
+    path, None for the skill root, or _OTHER_CWD for anywhere
+    else (absolute, home, another project, a template variable).
+    Only a known bundled cwd lets a bare filename be checked."""
+    target = target.strip("\"'").rstrip("/")
+    target = re.sub(
+        r"^\$\{?(?:CLAUDE_SKILL_DIR|SKILL_DIR)\}?/", "", target)
+    if target in ("", "-") or target.startswith(
+            ("/", "~", "$", "%")) or re.match(r"^[A-Za-z]:", target) \
+            or any(ch in target for ch in "<>{}|*?"):
+        return _OTHER_CWD
+    if target == ".":
+        return cwd
+    if cwd == _OTHER_CWD:
+        return _OTHER_CWD
+    parts = cwd.split("/") if cwd else []
+    for part in target.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return _OTHER_CWD
+            parts.pop()
+        else:
+            parts.append(part)
+    if not parts:
+        return None
+    if parts[0] in _BUNDLED_DIRS:
+        return "/".join(parts)
+    return _OTHER_CWD
+
+
+def _cd_target(segment):
+    toks = _command_tokens(segment)
+    if toks and toks[0] in ("cd", "pushd"):
+        return toks[1] if len(toks) > 1 else ""
+    if toks and toks[0] == "popd":
+        return ".."  # back out of the pushed bundled folder
+    return None
+
+
+def _next_cwd(line, cwd):
+    """cwd after a whole shell-fence line, for the next line.
+    A cd inside a subshell or a pipeline does not persist."""
+    if line.strip().startswith("("):
+        return cwd
+    segments = _split_shell(line)
+    for idx, (segment, op_before) in enumerate(segments):
+        op_after = (segments[idx + 1][1]
+                    if idx + 1 < len(segments) else None)
+        if op_before == "|" or op_after == "|":
+            continue
+        if segment.strip().startswith("("):
+            continue
+        target = _cd_target(segment)
+        if target is not None:
+            cwd = _resolve_cwd(cwd, target)
+    return cwd
+
+
+def _resolve_ref(cwd, ref, skill_dir_var=False):
+    """A bundled reference as written, resolved against cwd.
+    None when cwd is somewhere else: `cd /tmp && python3
+    scripts/run.py` names /tmp's scripts, not this skill's."""
+    ref = ref.removeprefix("./")
+    if skill_dir_var or cwd is None:
+        return ref
+    if cwd == _OTHER_CWD:
+        return None
+    return f"{cwd}/{ref}"
+
+
+def _resolve_relative(cwd, name):
+    """A bare relative filename run from a bundled cwd."""
+    parts = cwd.split("/")
+    for part in name.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return "../" + name
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts)
+
+
+def _creation_stripped(segment, toks):
+    """Remove destination tokens a command creates rather than
+    reads: redirect targets, mkdir/touch/tee paths, the last
+    argument of cp/mv/ln, `rm -f` cleanup. Sources stay checked:
+    `cp scripts/src.py scripts/dst.py` still needs src.py."""
+    seg = re.sub(r"(?:\d*>>?|&>>?)\s*[\"']?[^\s\"';|&]+",
+                 " ", segment)
+    seg = re.sub(r"\d*>&\d+", " ", seg)
+    if not toks:
+        return seg
+    cmd = toks[0]
+    drop_all = cmd in ("mkdir", "touch", "tee") or (
+        cmd == "rm" and any(
+            t == "--force" or re.match(r"^-[a-z]*f", t)
+            for t in toks[1:]))
+    if drop_all:
+        keep = set()
+        for i, tok in enumerate(toks):
+            if tok in ("<", "-r", "--reference") \
+                    and i + 1 < len(toks):
+                keep.add(toks[i + 1])
+        for tok in toks[1:]:
+            if tok not in keep and re.match(
+                    r"^(?:\./)?(?:scripts|references|assets)/", tok):
+                seg = seg.replace(tok, " ", 1)
+    elif cmd in ("cp", "mv", "install", "ln", "rsync"):
+        args = [t for t in toks[1:] if not t.startswith("-")]
+        if len(args) >= 2 and re.match(
+                r"^(?:\./)?(?:scripts|references|assets)/", args[-1]):
+            seg = seg.replace(args[-1], " ", 1)
+    return seg
+
+
+def _bare_file_refs(toks, cwd):
+    """Files a command run from a bundled cwd reads by bare name:
+    `cd scripts && python3 gone.py`, `cd references && cat
+    guide.md`, `cd scripts && ./gone.sh`. Only the file argument
+    counts — `python3 run.py output.json` writes output.json,
+    `make test` and `python3 -c ...` name no bundled file."""
+    if not toks or cwd in (None, _OTHER_CWD):
+        return []
+    cmd, args = toks[0], toks[1:]
+    refs = []
+    def add(name):
+        name = name.rstrip(")}];")
+        if (name and name != "-" and not name.startswith("-")
+                and "\x01" not in name
+                and not re.match(r"^[A-Za-z][\w+.-]*:", name)
+                and not any(ch in name for ch in "<>{}$|*?%")):
+            if re.match(r"^(?:\./)?(?:scripts|references|assets)/",
+                        name):
+                return  # explicit form, handled by the path scan
+            refs.append(_resolve_relative(
+                cwd, name.removeprefix("./")))
+    if cmd in ("python", "python3", "py", "sh", "bash", "zsh",
+               "node", "ruby", "perl", "php"):
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-m", "-c", "-e", "--eval"):
+                return []  # module form handled separately
+            if arg in ("-W", "-X", "-r", "-I", "-d"):
+                i += 2
+                continue
+            if arg.startswith("-") and arg != "-":
+                i += 1
+                continue
+            add(arg.strip("\"'"))
+            break
+    elif cmd in ("cat", "head", "tail", "less", "more", "bat",
+                 "source", "."):
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-n", "-c", "--lines", "--bytes"):
+                i += 2
+                continue
+            if arg.startswith("-") or arg in (">", ">>", "<"):
+                i += 1
+                continue
+            if i and args[i - 1] in (">", ">>"):
+                i += 1
+                continue  # redirect target is created, not read
+            add(arg.strip("\"'"))
+            i += 1
+    elif "/" in cmd and not cmd.startswith(("/", "~", "$")):
+        add(cmd)  # ./gone.sh, sub/gone.sh run directly
+    return refs
+
+
+def _module_ref(toks, cwd):
+    """`python3 -m scripts.gone` needs scripts/gone.py or a
+    package; `python3 -m scripts` needs scripts/__main__.py.
+    Returns (primary, alternatives) or None. A stdlib module
+    (`-m http.server`) is not a bundled file."""
+    if not toks or toks[0] not in ("python", "python3", "py"):
+        return None
+    if cwd == _OTHER_CWD:
+        return None
+    args = toks[1:]
+    for i, arg in enumerate(args):
+        if arg in ("-c", "-"):
+            return None
+        if arg == "-m" and i + 1 < len(args):
+            module = args[i + 1].strip("\"'")
+            if not re.fullmatch(
+                    r"(?:scripts|references|assets)"
+                    r"(?:\.[A-Za-z_]\w*)*", module):
+                return None
+            base = module.replace(".", "/")
+            if cwd:
+                base = f"{cwd}/{base}"
+            if "." not in module:
+                primary = f"{base}/__main__.py"
+                return (primary, (primary,))
+            primary = f"{base}.py"
+            return (primary, (primary, f"{base}/__init__.py",
+                              f"{base}/__main__.py"))
+        if not arg.startswith("-"):
+            return None  # a script file comes first; -m is its arg
+    return None
+
+
+def _command_refs(line, absolute=False, cwd=None, direct_out=None):
     """Bundled-file references a command line actually runs.
 
     Not references: a comment (`# removed: scripts/old.py`), an
-    echo/printf string, a file guarded by an existence test
+    echo/printf string (but a command substitution inside one
+    runs), a file guarded by an existence test
     (`[ -f scripts/opt.py ] && python3 scripts/opt.py` — optional
-    by design), or a path under some other root
+    by design), a path under some other root
     (`${PROJECT_ROOT}/scripts/run.py`, `$HOME/scripts/run.py` —
-    only the skill-dir variables name this folder)."""
+    only the skill-dir variables name this folder), or a file the
+    command creates (`> scripts/out.txt`, `mkdir scripts/sub`,
+    the destination of `cp`). A `cd` into a bundled folder makes
+    the bare filenames after it bundled references, and explicit
+    `scripts/…` paths after it resolve from there."""
     stripped = line.strip()
     if stripped.startswith("#"):
         return []
-    if re.match(r"(?:echo|printf)\b", stripped) \
-            and "&&" not in line and ";" not in line:
-        return []
+    if absolute and re.fullmatch(
+            r"(?:\./)?(?:scripts|references|assets)/[^\s|]+"
+            r"(?:\s*\|\s*(?:\./)?(?:scripts|references|assets)"
+            r"/[^\s|]+)+", stripped):
+        return []  # quoted alternation, not a pipe
     line = re.split(r"\s+#", line, maxsplit=1)[0]
-    guards = {g.removeprefix("./") for g in re.findall(
-        r"(?:\[\s+|test\s+)-[fe]\s+[\"']?([^\s\"';\]]+)", line)}
-    cleaned = re.sub(
+    # `scripts/a.py|scripts/b.py` is an alternation template, not
+    # a pipe between two commands.
+    line = re.sub(
+        r"(?:\./)?(?:scripts|references|assets)/[^\s'\"`|]+"
+        r"\|(?:\./)?(?:scripts|references|assets)/[^\s'\"`|]+",
+        " ", line)
+    # Mark skill-dir-variable references so cwd resolution leaves
+    # them at the skill root.
+    line = re.sub(
         r"\$\{?(?:CLAUDE_SKILL_DIR|SKILL_DIR)\}?/"
-        r"(?=(?:scripts|references|assets)/)", "", line)
-    refs = [ref for ref in FENCE_PATH_RE.findall(cleaned)
-            if ref.removeprefix("./") not in guards]
-    # `../scripts/gone.py` escapes the skill folder.
-    refs += re.findall(
-        r"(?<![\w./\\-])(\.\./(?:scripts|references|assets)"
-        r"[/\\][^\s'\"`)\]}>]+)", cleaned)
-    if absolute:
-        # A literal absolute/home path quoted as the skill's file
-        # (`/home/alice/skill/scripts/run.py`, `~/scripts/run.py`,
-        # `C:\Users\alice\scripts\run.py`) will not travel. Only
-        # in backticks/<code>: in a shell fence an absolute path
-        # is a deliberate system path.
-        refs += re.findall(
-            r"(?<![\w.:/-])((?:[A-Za-z]:[\\/]|~/|/(?!/))"
-            r"[^\s'\"`)\]}>]*?(?:scripts|references|assets)"
-            r"[/\\][^\s'\"`)\]}>]+)", cleaned)
+        r"(?=(?:scripts|references|assets)/)", "\x01", line)
+    guards = set()
+    refs = []
+    segments = _split_shell(line)
+    for idx, (segment, op_before) in enumerate(segments):
+        op_after = (segments[idx + 1][1]
+                    if idx + 1 < len(segments) else None)
+        toks = _command_tokens(segment)
+        target = _cd_target(segment)
+        if target is not None:
+            # A pipelined cd runs in a subshell; it does not move
+            # the commands after the pipe.
+            if op_before != "|" and op_after != "|":
+                cwd = _resolve_cwd(cwd, target.replace("\x01", ""))
+            continue
+        guard = re.findall(
+            r"(?:\[\s+|test\s+|if\s+\[\s+)-[fe]\s+"
+            r"[\"']?([^\s\"';\]]+)", segment)
+        if guard:
+            for name in guard:
+                name = name.replace("\x01", "")
+                if re.match(r"^(?:\./)?(?:scripts|references"
+                            r"|assets)/", name):
+                    resolved = _resolve_ref(cwd, name)
+                elif cwd not in (None, _OTHER_CWD):
+                    resolved = _resolve_relative(cwd, name)
+                else:
+                    resolved = name.removeprefix("./")
+                if resolved:
+                    guards.add(resolved)
+            continue  # the test itself reads nothing
+        if toks and toks[0] in ("echo", "printf"):
+            # The string is printed, not run — except command
+            # substitutions inside it, which do run.
+            for inner in re.findall(r"\$\(([^)]*)\)|`([^`]*)`",
+                                    segment):
+                refs += _command_refs(
+                    inner[0] or inner[1], absolute=absolute,
+                    cwd=cwd, direct_out=direct_out)
+            continue
+        seg = _creation_stripped(segment, toks)
+        found = []
+        for m in FENCE_PATH_RE.finditer(seg):
+            var = m.start() > 0 and seg[m.start() - 1] == "\x01"
+            resolved = _resolve_ref(cwd, m.group(1), var)
+            if resolved:
+                found.append(resolved)
+        # Subshell / command substitution run the file directly:
+        # `(scripts/gone.py)`, `x=$(scripts/gone.py)`. Link syntax
+        # `[x](references/nope.md)` is preceded by `]`, not here.
+        for m in re.finditer(
+                r"(?:^|[\s;&|=(])\$?\(\s*"
+                r"((?:\./)?(?:scripts|references|assets)"
+                r"[/\\][^\s'\"` )\]}>]+)", seg):
+            var = "\x01" in seg[max(0, m.start()):m.start(1)]
+            resolved = _resolve_ref(cwd, m.group(1), var)
+            if resolved:
+                found.append(resolved)
+                if direct_out is not None:
+                    direct_out.append(resolved)
+        # `../scripts/gone.py` escapes the skill folder — unless
+        # cwd is a bundled subfolder it climbs back out of.
+        for raw in re.findall(
+                r"(?<![\w./\\-])((?:\.\./)+"
+                r"(?:scripts|references|assets)"
+                r"[/\\][^\s'\"` )\]}>]+)", seg):
+            if cwd == _OTHER_CWD:
+                continue
+            if cwd:
+                found.append(_resolve_relative(cwd, raw))
+            else:
+                found.append(raw)
+        if absolute:
+            # A literal absolute/home path quoted as the skill's
+            # file (`/home/alice/skill/scripts/run.py`,
+            # `~/scripts/run.py`) will not travel. Only in
+            # backticks/<code>: in a shell fence an absolute path
+            # is a deliberate system path.
+            found += re.findall(
+                r"(?<![\w.:/-])((?:[A-Za-z]:[\\/]|~/|/(?!/))"
+                r"[^\s'\"` )\]}>]*?(?:scripts|references|assets)"
+                r"[/\\][^\s'\"` )\]}>]+)", seg)
+        if cwd not in (None, _OTHER_CWD):
+            for name in re.findall(
+                    r"(?<!<)<\s*[\"']?([^\s\"';|&>]+)", seg):
+                if not re.match(
+                        r"^(?:\./)?(?:scripts|references|assets)/",
+                        name) and not name.startswith(
+                        ("/", "~", "$", "%")) and not any(
+                        ch in name for ch in "<>{}$|*?"):
+                    found.append(_resolve_relative(
+                        cwd, name.removeprefix("./")))
+        module = _module_ref(toks, cwd)
+        if module and module[0] not in guards:
+            found.append(module)
+        bare = _bare_file_refs(toks, cwd)
+        found += bare
+        # Direct execution needs +x: `./scripts/run.py` anywhere,
+        # or `scripts/run.py` in command position in a shell
+        # fence. A backticked prose mention of the same path is
+        # not a run.
+        if direct_out is not None and toks and (
+                toks[0].startswith("./")
+                or (not absolute and re.match(
+                    r"^(?:scripts|references|assets)/", toks[0]))
+                or (bare and toks[0].startswith("./"))):
+            direct = _resolve_ref(cwd, toks[0]) \
+                if re.match(r"^(?:\./)?(?:scripts|references"
+                            r"|assets)/", toks[0]) else bare[0]
+            if direct:
+                direct_out.append(direct)
+        refs += [r for r in found
+                 if (r[0] if isinstance(r, tuple) else r)
+                 not in guards]
     return refs
 
 
@@ -847,6 +1240,50 @@ def _has_exact_skill_md(skill_dir):
         return False
 
 
+
+def _has_example(body):
+    """A copyable example: a fenced block with real content, a
+    non-empty <pre>, or an indented code block. An empty,
+    whitespace-only, or comment-only fence is a placeholder for
+    an example, not an example."""
+    fence = None  # (char, length, lang)
+    for line in body.splitlines():
+        fm = FENCE_RE.match(line)
+        if fence is None:
+            if fm and not (fm.group(1).startswith("`")
+                           and "`" in fm.group(2)):
+                info = fm.group(2).strip().split()
+                fence = (fm.group(1)[0], len(fm.group(1)),
+                         info[0].lower() if info else "")
+            elif re.match(r"^ {4}\S", line):
+                return True
+            continue
+        if fm and fm.group(1)[0] == fence[0] \
+                and len(fm.group(1)) >= fence[1] \
+                and not fm.group(2).strip():
+            fence = None
+            continue
+        content = line.strip().lstrip(">").strip()
+        if not content:
+            continue
+        lang = fence[2]
+        if lang in ("bash", "sh", "shell", "zsh", "fish", "python",
+                    "py", "ruby", "perl", "yaml", "yml", "toml",
+                    "powershell", "pwsh") \
+                and content.startswith("#"):
+            continue
+        if lang in ("js", "javascript", "ts", "typescript", "java",
+                    "c", "cpp", "go", "rust", "swift", "kotlin") \
+                and content.startswith("//"):
+            continue
+        return True
+    for m in re.finditer(r"<pre\b[^>]*>(.*?)</pre>", body,
+                         re.IGNORECASE | re.DOTALL):
+        if html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip():
+            return True
+    return False
+
+
 def lint_skill(skill_dir):
     """Return a list of Finding for the skill folder at skill_dir."""
     skill_dir = _skill_dir(skill_dir)
@@ -1003,8 +1440,7 @@ def lint_skill(skill_dir):
         findings.append(Finding(
             "error", "empty-body",
             "body is empty; the skill would load with no instructions"))
-    elif not re.search(r"(?m)^\s*(?:>\s*)?(?:```|~~~)|^ {4}\S|<pre[ >]",
-                       visible_body):
+    elif not _has_example(visible_body):
         findings.append(Finding(
             "warning", "no-example",
             "no code block in the body; one copyable example beats "
@@ -1043,13 +1479,18 @@ def lint_skill(skill_dir):
     script_refs = []  # (line_no, ref)
     direct_refs = set()  # `./scripts/run.py` run directly (needs +x)
 
-    def _collect_refs(content, line_no, absolute=False):
-        for ref in _command_refs(content, absolute=absolute):
-            script_refs.append((line_no, ref))
-        for ref in re.findall(
-                r"(?:^|[\s;&|])(\./(?:scripts|references|assets)"
-                r"/[^\s'\"`)\]}>]+)", content):
-            direct_refs.add(ref.removeprefix("./"))
+    def _collect_refs(content, line_no, absolute=False, cwd=None):
+        # A multi-line command block keeps its working directory
+        # from line to line (`cd scripts` then `python3 gone.py`
+        # on the next line still runs scripts/gone.py).
+        for offset, sub in enumerate(content.splitlines() or [""]):
+            direct = []
+            for ref in _command_refs(sub, absolute=absolute,
+                                     cwd=cwd, direct_out=direct):
+                script_refs.append((line_no + offset, ref))
+            direct_refs.update(direct)
+            cwd = _next_cwd(sub, cwd)
+        return cwd
 
     def _blank_span(m):
         content = m.group(2)
@@ -1073,6 +1514,7 @@ def lint_skill(skill_dir):
     # examples. Scan the raw lines with their own fence tracking
     # (the blanked scan above cannot see inside backtick fences).
     raw_fence = None  # (char, length, lang, open_line)
+    fence_cwd = None  # cd state inside the open command fence
     for idx, raw_line in enumerate(raw_lines):
         fm = FENCE_RE.match(raw_line)
         if raw_fence is None and fm and not (
@@ -1081,17 +1523,22 @@ def lint_skill(skill_dir):
             raw_fence = (fm.group(1)[0], len(fm.group(1)),
                          info[0].lower() if info else "",
                          body_start + 1 + idx)
+            fence_cwd = None
             continue
         if raw_fence is not None and fm \
                 and fm.group(1)[0] == raw_fence[0] \
                 and len(fm.group(1)) >= raw_fence[1] \
                 and not fm.group(2).strip():
             raw_fence = None
+            fence_cwd = None
             continue
         if raw_fence is not None \
-                and raw_fence[2] in COMMAND_FENCE_LANGS \
-                and "triggerkiln:ignore" not in raw_line:
-            _collect_refs(raw_line, body_start + 1 + idx)
+                and raw_fence[2] in COMMAND_FENCE_LANGS:
+            if "triggerkiln:ignore" not in raw_line:
+                fence_cwd = _collect_refs(
+                    raw_line, body_start + 1 + idx, cwd=fence_cwd)
+            else:
+                fence_cwd = _next_cwd(raw_line, fence_cwd)
     if raw_fence is not None:
         # Everything after an unclosed fence renders as code; the
         # instructions below it never reach the agent as prose.
@@ -1248,9 +1695,7 @@ def lint_skill(skill_dir):
         if _line_ignored(line_no):
             continue
         inner = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
-        for offset, inner_line in enumerate(inner.splitlines()):
-            _collect_refs(inner_line, line_no + offset,
-                          absolute=True)
+        _collect_refs(inner, line_no, absolute=True)
     def _title_placeholder(title, line_no):
         # The destination may be finished while its title is not:
         # `[guide](references/guide.md "TODO: fill")`. A title
@@ -1322,6 +1767,9 @@ def lint_skill(skill_dir):
         _check_link(skill_dir, dest, line_no, findings,
                     fragment=fragment, self_text=text)
     for line_no, raw_ref in dict.fromkeys(script_refs):
+        alternatives = ()
+        if isinstance(raw_ref, tuple):
+            raw_ref, alternatives = raw_ref
         if "\x00" in raw_ref:
             findings.append(Finding(
                 "error", "missing-referenced-file",
@@ -1351,18 +1799,29 @@ def lint_skill(skill_dir):
                 f"body references `{ref}` outside the skill "
                 "folder; it will break when the skill is copied",
                 line=line_no))
-        elif not _exact_exists(skill_dir, ref):
+        elif alternatives and not any(
+                _exact_exists(skill_dir, alt)
+                and (skill_dir / alt).is_file()
+                for alt in alternatives):
+            # `python3 -m scripts.gone`: any of the module forms
+            # would do, and none of them shipped.
+            names = " or ".join(f"`{alt}`" for alt in alternatives)
+            findings.append(Finding(
+                "error", "missing-referenced-file",
+                f"body references {names} but none is in the "
+                "skill folder", line=line_no))
+        elif not alternatives and not _exact_exists(skill_dir, ref):
             findings.append(Finding(
                 "error", "missing-referenced-file",
                 f"body references `{ref}` but it is not in the "
                 "skill folder", line=line_no))
-        elif (skill_dir / ref).is_dir() \
-                or not (skill_dir / ref).is_file():
+        elif not alternatives and ((skill_dir / ref).is_dir()
+                or not (skill_dir / ref).is_file()):
             findings.append(Finding(
                 "error", "missing-referenced-file",
                 f"body references `{ref}` but it is not a regular "
                 "file in the skill folder", line=line_no))
-        elif (skill_dir / ref).stat().st_size == 0 \
+        elif not alternatives and (skill_dir / ref).stat().st_size == 0 \
                 and Path(ref).name != "__init__.py":
             findings.append(Finding(
                 "warning", "empty-referenced-file",
@@ -1372,7 +1831,7 @@ def lint_skill(skill_dir):
                 and not os.access(skill_dir / ref, os.X_OK):
             findings.append(Finding(
                 "warning", "script-not-executable",
-                f"`./{ref}` is run directly but is not "
+                f"`{ref}` is run directly but is not "
                 "executable; chmod +x it or run it via python3",
                 line=line_no))
     # Wrapped reference uses the per-line scan cannot see
@@ -1611,7 +2070,18 @@ def _report(findings, fmt, label):
     return 1 if errors else 0
 
 
-def _check_path(raw):
+def _io_error(fmt, label, message):
+    """Usage/IO failure, exit 2. With --format json the failure is
+    still JSON on stdout (same schema as a findings report), so a
+    CI step parsing stdout does not die on an empty stream."""
+    if fmt == "json":
+        _report([Finding("error", "io-error", message)], fmt, label)
+    else:
+        print(f"error: {message}", file=sys.stderr)
+    return 2
+
+
+def _check_path(raw, fmt="markdown"):
     """Return the skill folder for a CLI path, or None after printing
     a fix-it hint. Exit-code contract: bad paths are usage errors."""
     path = Path(raw)
@@ -1619,26 +2089,25 @@ def _check_path(raw):
                          and path.name.lower() == "skill.md"):
         return _skill_dir(path)
     if path.is_file():
-        print(f"error: {raw} is a file; pass the skill folder or "
-              "its SKILL.md", file=sys.stderr)
+        _io_error(fmt, raw, f"{raw} is a file; pass the skill "
+                  "folder or its SKILL.md")
     elif path.exists():
-        print(f"error: {raw} is not a directory", file=sys.stderr)
+        _io_error(fmt, raw, f"{raw} is not a directory")
     else:
-        print(f"error: no such file or directory: {raw}",
-              file=sys.stderr)
+        _io_error(fmt, raw, f"no such file or directory: {raw}")
     return None
 
 
 def cmd_lint(args):
-    folder = _check_path(args.path)
+    folder = _check_path(args.path, args.format)
     if folder is None:
         return 2
     try:
         findings = lint_skill(folder)
     except OSError as exc:
-        print(f"error: cannot read {folder / 'SKILL.md'}: "
-              f"{exc.strerror or exc}", file=sys.stderr)
-        return 2
+        return _io_error(args.format, args.path,
+                         f"cannot read {folder / 'SKILL.md'}: "
+                         f"{exc.strerror or exc}")
     code = _report(findings, args.format, args.path)
     if args.strict and findings:
         return 1
@@ -1646,7 +2115,7 @@ def cmd_lint(args):
 
 
 def cmd_test(args):
-    folder = _check_path(args.path)
+    folder = _check_path(args.path, args.format)
     if folder is None:
         return 2
     checked, findings = smoke_test(folder)

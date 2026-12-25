@@ -1117,6 +1117,182 @@ class CliTests(unittest.TestCase):
             (folder / "references" / "a(b(c)).md").write_text("x")
             self.assertEqual(triggerkiln.lint_skill(folder), [])
 
+
+    def test_cd_into_bundled_folder_bare_files_checked(self):
+        # Must-flag: after cd/pushd into a bundled folder, the bare
+        # filename a command runs is a bundled reference — same
+        # line, later fence lines, and in a backticked command.
+        for extra in (
+                "\n```bash\ncd scripts && python3 gone.py\n```\n",
+                "\n```bash\ncd scripts; ./gone.sh\n```\n",
+                "\n```bash\npushd references && cat guide.md\n```\n",
+                "\n```bash\ncd scripts\npython3 gone.py\n```\n",
+                "\n```bash\ncd scripts && python3 - < input.txt\n```\n",
+                "\nRun `cd scripts && python3 gone.py` now.\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(
+                    "missing-referenced-file",
+                    checks(triggerkiln.lint_skill(
+                        make_skill(tmp, text=GOOD.format(name="my-skill")
+                                   + extra))), extra)
+        # Must-stay-clean: the file exists, cd leaves the skill,
+        # cd .. climbs back out, the command names no file, an
+        # existence guard covers it, or a subshell cd ends.
+        clean = GOOD.format(name="my-skill") + (
+            "\n```bash\n"
+            "cd scripts && python3 run.py output.json\n"
+            "cd /tmp && python3 gone.py\n"
+            "cd scripts && make test && python3 -c \"print(1)\"\n"
+            "cd scripts && [ -f opt.py ] && python3 opt.py\n"
+            "cd scripts && python3 $TOOL.py\n"
+            "(cd scripts && python3 run.py)\n"
+            "python3 other.py\n"
+            "```\n\n`scripts/run.py` is bundled with this skill.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "run.py").write_text("x = 1\n")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        # An explicit scripts/ path after cd scripts resolves from
+        # there (scripts/scripts/…), while the skill-dir variable
+        # still names the root.
+        bad = GOOD.format(name="my-skill") + (
+            "\n```bash\ncd scripts && python3 scripts/run.py\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=bad)
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "run.py").write_text("x = 1\n")
+            self.assertIn("missing-referenced-file",
+                          checks(triggerkiln.lint_skill(folder)))
+        ok = GOOD.format(name="my-skill") + (
+            "\n```bash\ncd scripts && python3 "
+            "$CLAUDE_SKILL_DIR/scripts/run.py\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=ok)
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "run.py").write_text("x = 1\n")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_python_module_references_checked(self):
+        # Must-flag: -m scripts.gone needs the module file or a
+        # package; -m scripts needs __main__.py, not just
+        # __init__.py.
+        for extra in (
+                "\n```bash\npython3 -m scripts.gone\n```\n",
+                "\n```bash\npython3 -B -m scripts.sub.gone\n```\n",
+                "\n```bash\nuv run python -m scripts.gone\n```\n",
+                "\nRun `python3 -m scripts.gone`.\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(
+                    "missing-referenced-file",
+                    checks(triggerkiln.lint_skill(
+                        make_skill(tmp, text=GOOD.format(name="my-skill")
+                                   + extra))), extra)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(
+                tmp, text=GOOD.format(name="my-skill")
+                + "\n```bash\npython3 -m scripts\n```\n")
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "__init__.py").write_text("")
+            self.assertIn("missing-referenced-file",
+                          checks(triggerkiln.lint_skill(folder)))
+        # Must-stay-clean: module file, package, __main__, a
+        # stdlib module, and an existence-guarded module.
+        clean = GOOD.format(name="my-skill") + (
+            "\n```bash\n"
+            "python3 -m scripts.run\n"
+            "python3 -m scripts.pkg\n"
+            "python3 -m http.server 8000\n"
+            "[ -f scripts/opt.py ] && python3 -m scripts.opt\n"
+            "```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "scripts" / "pkg").mkdir(parents=True)
+            (folder / "scripts" / "run.py").write_text("x = 1\n")
+            (folder / "scripts" / "pkg" / "__init__.py").write_text("")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+
+    def test_command_creation_and_echo_contexts(self):
+        # Must-stay-clean: files a command creates (redirect,
+        # mkdir, touch, cp destination, rm -f, tee) and echo
+        # strings are not bundled references, even with ; or |.
+        clean = GOOD.format(name="my-skill") + (
+            "\n```bash\n"
+            "python3 scripts/run.py > scripts/out.txt\n"
+            "mkdir -p scripts/sub && touch scripts/new.py\n"
+            "cp scripts/run.py scripts/copy.py\n"
+            "rm -rf scripts/old.py\n"
+            "cat references/in.txt | tee scripts/log.txt\n"
+            "echo \"scripts/example.py\"; ls\n"
+            "echo scripts/example.py | cat\n"
+            "```\n\nSee `[x](references/nope.md)` syntax.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp, text=clean)
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "run.py").write_text("x = 1\n")
+            (folder / "references").mkdir()
+            (folder / "references" / "in.txt").write_text("x\n")
+            self.assertEqual(triggerkiln.lint_skill(folder), [])
+        # Must-flag: a cp source, a bare rm, a command after an
+        # echo pipe, a command substitution, and a subshell run.
+        for extra in (
+                "\n```bash\ncp scripts/src.py scripts/dst.py\n```\n",
+                "\n```bash\nrm scripts/old.py\n```\n",
+                "\n```bash\necho x | xargs python3 scripts/gone.py\n```\n",
+                "\n```bash\necho $(scripts/gone.py)\n```\n",
+                "\n```bash\n(scripts/gone.py)\n```\n",
+                "\n```bash\npython3 scripts/run.py < references/in.txt\n```\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(
+                    "missing-referenced-file",
+                    checks(triggerkiln.lint_skill(
+                        make_skill(tmp, text=GOOD.format(name="my-skill")
+                                   + extra))), extra)
+
+    def test_empty_example_does_not_count(self):
+        # An empty, whitespace-only, or comment-only fence and an
+        # empty <pre> are placeholders for an example.
+        for extra in ("\n```bash\n```\n", "\n~~~\n   \n~~~\n",
+                      "\n```python\n# just a comment\n```\n",
+                      "\n```js\n// just a comment\n```\n",
+                      "\n<pre></pre>\n", "\n<pre>  \n </pre>\n"):
+            text = ("---\nname: my-skill\ndescription: Do the thing "
+                    "well. Use when asked for the thing at all, "
+                    "before finishing.\n---\n\n# Thing\n" + extra)
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(
+                    "no-example",
+                    checks(triggerkiln.lint_skill(
+                        make_skill(tmp, text=text))), extra)
+        # A real fence, a Markdown heading fence, a non-empty
+        # <pre>, and an empty fence beside a real one all count.
+        for extra in ("\n```bash\necho done\n```\n",
+                      "\n```markdown\n# Title example\n```\n",
+                      "\n<pre>echo done</pre>\n",
+                      "\n```bash\n```\n\n```python\nx = 1\n```\n"):
+            text = ("---\nname: my-skill\ndescription: Do the thing "
+                    "well. Use when asked for the thing at all, "
+                    "before finishing.\n---\n\n# Thing\n" + extra)
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(
+                    triggerkiln.lint_skill(make_skill(tmp, text=text)),
+                    [], extra)
+
+    def test_json_io_error_is_still_json(self):
+        # --format json on a bad path: exit 2, parseable JSON on
+        # stdout in the findings schema; markdown stays on stderr.
+        for command in ("lint", "test"):
+            result = self.run_cli(command, str(ROOT / "no-such-dir"),
+                                  "--format", "json")
+            self.assertEqual(result.returncode, 2)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["errors"], 1)
+            self.assertEqual(payload["findings"][0]["check"],
+                             "io-error")
+            plain = self.run_cli(command, str(ROOT / "no-such-dir"))
+            self.assertEqual(plain.returncode, 2)
+            self.assertIn("no such file", plain.stderr)
+
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
                    / "triggerkiln.py")

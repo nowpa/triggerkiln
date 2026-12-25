@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.5 — 2026-12-25
+
+- Commands that change directory first are checked where they
+  actually run: `cd scripts && python3 gone.py`,
+  `pushd references && cat guide.md`, a `cd scripts` line followed
+  by `python3 gone.py` on later fence lines, `./gone.sh`, and a
+  stdin redirect (`python3 - < input.txt`) are
+  `missing-referenced-file` errors when the file never shipped.
+  An explicit `scripts/…` path after `cd scripts` resolves from
+  there (`scripts/scripts/…`); `$CLAUDE_SKILL_DIR/scripts/…` still
+  names the skill root, and `cd /tmp` (or any non-bundled folder)
+  makes later paths someone else's files, not bundled references.
+  `make test`, `python3 -c …`, an output argument
+  (`python3 run.py output.json`), a template name, and an
+  existence-guarded file stay clean.
+- `python3 -m scripts.gone` needs `scripts/gone.py` or a package
+  (`scripts/gone/__init__.py` / `__main__.py`); `python3 -m
+  scripts` needs `scripts/__main__.py` — an `__init__.py` alone
+  does not run. Flags before `-m` and `uv run python -m …` are
+  recognised; a stdlib module (`-m http.server`) stays clean.
+- Creation contexts are no longer false positives: a redirect
+  target (`> scripts/out.txt`), `mkdir`/`touch`/`tee` paths, the
+  destination of `cp`/`mv`/`ln`, and `rm -f` cleanup are files
+  the command makes or removes, not bundled references — while a
+  `cp` source, a bare `rm`, and a stdin redirect input are still
+  checked. An `echo` string stays clean even with `;` or `|`
+  after it, and the command after that pipe
+  (`echo x | xargs python3 scripts/gone.py`), a command
+  substitution (`echo $(scripts/gone.py)`), and a subshell run
+  (`(scripts/gone.py)`) are checked.
+- An empty, whitespace-only, or comment-only fenced block and an
+  empty `<pre>` no longer count as the copyable example; they
+  warn `no-example` like a body with no code block at all.
+- `--format json` on a bad path (or an unreadable `SKILL.md`)
+  prints a JSON `io-error` finding on stdout in the usual schema
+  and still exits `2`, instead of leaving CI parsers an empty
+  stream; the markdown format keeps the message on stderr.
+- Tests: 77.
+
 ## 0.2.4 — 2026-12-25
 
 - Tag-specific HTML destinations are existence-checked like
