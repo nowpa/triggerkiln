@@ -1,5 +1,9 @@
 # TriggerKiln
 
+[![CI](https://github.com/nowpa/triggerkiln/actions/workflows/ci.yml/badge.svg)](https://github.com/nowpa/triggerkiln/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nowpa/triggerkiln)](https://github.com/nowpa/triggerkiln/releases)
+[![License: MIT](https://img.shields.io/github/license/nowpa/triggerkiln)](LICENSE)
+
 **Forge agent skills that actually trigger.** An agent decides whether
 to load your skill from its `name` and `description` alone, then
 follows whatever files the body points at. TriggerKiln scaffolds new

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Repository infrastructure: Dependabot updates for GitHub Actions,
+  CODEOWNERS, dependency review on pull requests, full-SHA action
+  pinning, and a tag-driven release workflow that packages the zip,
+  publishes its SHA-256 checksum, and attests build provenance.
+
 ## 0.2.2 — 2026-12-25
 
 - Windows/macOS: a lowercase `skill.md` is now reported with the

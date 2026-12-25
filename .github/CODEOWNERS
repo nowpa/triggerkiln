@@ -1,0 +1,8 @@
+# TriggerKiln is maintained by nowpa. Security-sensitive and release
+# surfaces are listed explicitly so review requests stay obvious if
+# ownership is split later.
+* @nowpa
+/.github/ @nowpa
+/SECURITY.md @nowpa
+/triggerkiln.py @nowpa
+/skills/ @nowpa
