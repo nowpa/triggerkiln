@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Inline destinations may contain one level of balanced parentheses
@@ -471,11 +471,23 @@ def _read_skill_md(md):
             "re-save it as UTF-8 instead of a legacy encoding")
 
 
+def _has_exact_skill_md(skill_dir):
+    """True only if a directory entry is named exactly SKILL.md.
+    On case-insensitive filesystems (Windows/macOS) `is_file()`
+    happily opens a lowercase `skill.md` that Linux loaders and
+    CI will not find — check the entry name, not the open."""
+    try:
+        return any(e.name == "SKILL.md" and e.is_file()
+                   for e in Path(skill_dir).iterdir())
+    except OSError:
+        return False
+
+
 def lint_skill(skill_dir):
     """Return a list of Finding for the skill folder at skill_dir."""
     skill_dir = _skill_dir(skill_dir)
     md = skill_dir / "SKILL.md"
-    if not md.is_file():
+    if not _has_exact_skill_md(skill_dir):
         return [_missing_skill_md(skill_dir)]
     text, encoding_error = _read_skill_md(md)
     if encoding_error:
@@ -884,7 +896,7 @@ def smoke_test(skill_dir):
     so `test` on the wrong directory fails instead of false-green.
     """
     skill_dir = _skill_dir(skill_dir)
-    if not (skill_dir / "SKILL.md").is_file():
+    if not _has_exact_skill_md(skill_dir):
         return 0, [_missing_skill_md(skill_dir)]
     try:
         (skill_dir / "SKILL.md").read_bytes()

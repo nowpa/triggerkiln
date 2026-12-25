@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — 2026-12-25
+
+- Windows/macOS: a lowercase `skill.md` is now reported with the
+  rename hint instead of linting clean — case-insensitive
+  filesystems let `is_file()` open it, but Linux loaders and CI
+  look for `SKILL.md` exactly. Caught by the first Windows CI run.
+
 ## 0.2.0 — 2026-12-25
 
 - Renamed SkillKiln → TriggerKiln before first release: the old name
