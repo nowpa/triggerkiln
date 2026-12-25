@@ -4455,9 +4455,11 @@ _WRAPPER_VALUE_FLAGS = {
     "sudo": {"-u", "--user", "-g", "--group", "-h", "--host",
              "-p", "--prompt", "-C", "--close-from", "-T",
              "--command-timeout", "-D", "--chdir", "-R",
-             "--chroot"},
+             "--chroot", "-r", "--role", "-t", "--type",
+             "-U", "--other-user"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-a",
+            "--argv0"},
     "doas": {"-u", "-C"},
-    "env": {"-u", "--unset", "-C", "--chdir"},
     "nice": {"-n", "--adjustment"},
     "stdbuf": {"-i", "-o", "-e", "--input", "--output",
                "--error"},
@@ -4474,7 +4476,11 @@ _WRAPPER_VALUE_FLAGS = {
     "chrt": {"-p", "--pid"},
     "taskset": {"-c", "--cpu-list", "-p", "--pid"},
     "watch": {"-n", "--interval"},
+    "firejail": {"--profile"},
+    "ltrace": {"-o", "-e", "-p"},
+    "fakeroot": {"-l", "--lib"},
     "systemd-run": {"-p", "--property", "-u", "--unit",
+                    "-M", "--machine",
                     "--description", "-E", "--setenv",
                     "--uid", "--gid", "--slice", "-t",
                     "--timer-property",
@@ -4488,6 +4494,7 @@ _WRAPPER_VALUE_FLAGS = {
     "bwrap": {"--bind", "--ro-bind", "--dev-bind",
               "--proc", "--dev", "--tmpfs", "--chdir",
               "--symlink", "--bind-try", "--ro-bind-try",
+              "--dir", "--uid", "--gid",
               "--setenv", "--unsetenv"},
     "nsenter": {"-t", "--target", "-S", "--setuid",
                 "-G", "--setgid"},
@@ -4496,7 +4503,8 @@ _WRAPPER_VALUE_FLAGS = {
     "script": {"-c", "--command", "-O", "--log-out"},
     "strace": {"-o", "-e", "-p", "-s"},
     "valgrind": {"--tool", "--log-file"},
-    "unshare": {"--map-user", "--map-group"},
+    "unshare": {"--map-user", "--map-group",
+                "--propagation"},
     "bubblewrap": {"--bind", "--ro-bind", "--dev-bind",
                    "--proc", "--dev", "--tmpfs",
                    "--chdir", "--symlink", "--bind-try",
@@ -4508,7 +4516,7 @@ _WRAPPER_VALUE_FLAGS = {
     "systemd-nspawn": {"-D", "--directory", "-u",
                        "--user", "--bind", "--bind-ro"},
     "proot": {"-r", "--rootfs", "-b", "--bind",
-              "-w", "--pwd"},
+              "-w", "--pwd", "-q", "--qemu"},
     "chroot": {"--userspec", "--groups"},
     "sandbox-exec": {"-D", "-f", "-p"},
 }
@@ -4519,6 +4527,8 @@ _WRAPPERS = set(_WRAPPER_VALUE_FLAGS) | {
     "hyperfine", "script", "podman", "nerdctl",
     "direnv", "dotenv", "asdf", "volta", "fnm",
     "ltrace", "chroot", "firejail", "sandbox-exec",
+    "perf", "parallel", "numactl", "xvfb-run",
+    "faketime", "proxychains4",
     "setpriv", "perf", "systemd-nspawn", "bubblewrap",
     "proot", "eatmydata", "systemd-run"}
 _ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.DOTALL)
@@ -4653,9 +4663,7 @@ def _strip_wrappers(toks):
         toks = toks[1:]
         value_flags = _WRAPPER_VALUE_FLAGS.get(head, set())
         positional = 1 if head in ("timeout", "flock",
-                                   "taskset", "chrt",
-                                   "chroot",
-                                   "sandbox-exec") else 0
+                                   "chrt", "chroot") else 0
         while toks:
             tok = toks[0]
             m = _ASSIGN_RE.match(tok)
@@ -4684,10 +4692,14 @@ def _strip_wrappers(toks):
                 if re.fullmatch(r"-[A-Za-z]+", flag) and \
                         len(flag) > 2 and any(
                             "-" + c in value_flags
-                            for c in flag[1:]) and toks:
+                            for c in flag[1:-1]) and toks:
                     toks = toks[1:]
                     continue
-                if "=" not in tok and flag in value_flags \
+                if "=" not in tok and (flag in value_flags
+                        or (flag.startswith("--")
+                            and len(flag) > 4 and any(
+                                f.startswith(flag)
+                                for f in value_flags))) \
                         and toks:
                     toks = toks[1:]
                     if head in ("bwrap", "bubblewrap") \
@@ -4836,8 +4848,20 @@ def _env_assignment_bad(name, value):
         name = name.upper()
     if name.upper() != name and name.upper() in (
             "GIT_PAGER", "PAGER", "EDITOR", "PATH",
-            "HOME", "SHELL"):
+            "HOME", "SHELL", "LD_PRELOAD", "PYTHONPATH",
+            "NODE_OPTIONS", "RUBYOPT", "PERL5OPT"):
         name = name.upper()
+    if name == "GOSUMDB":
+        return _low not in ("sum.golang.org", "off") \
+            and bool(value)
+    if name.startswith("GIT_TRACE2"):
+        return bool(value)
+    if name.startswith(("CARGO_", "ANSIBLE_", "HELM_")) \
+            and any(k in name for k in (
+                "RUNNER", "RUSTC", "CONFIG", "PLUGINS",
+                "PATH", "HOME", "VAULT", "LIBRARY",
+                "CALLBACK", "REGISTRY", "INDEX")):
+        return bool(value)
     if name.startswith("LUA_INIT"):
         return bool(value)
     if name.startswith("CARGO_TARGET_") and \
@@ -4870,9 +4894,6 @@ def _env_assignment_bad(name, value):
         return value.strip() == "*"
     if name in ("GONOSUMDB", "GONOSUMCHECK"):
         return bool(value)
-    if name == "GOSUMDB":
-        return _low in ("off", "sum.golang.org") and \
-            _low == "off"
     if name in ("PIP_TRUSTED_HOST", "UV_INSECURE_HOST"):
         return any(h.strip("\"'").lower().rstrip(".")
                    not in _PYPI_HOSTS
@@ -4884,7 +4905,8 @@ def _env_assignment_bad(name, value):
     if name.startswith("CARGO_REGISTRIES_") and \
             name.endswith("_INDEX"):
         return not _url_host_ok(
-            re.sub(r"^sparse\+", "", value), _CRATES_HOSTS)
+            re.sub(r"^sparse\+", "", value),
+            _CRATES_HOSTS | {"index.crates.io"})
     if name == "HOME":
         return value not in ("~", "$HOME", "${HOME}") and \
             not re.fullmatch(r"/(?:home|Users)/[^/]+",
@@ -4899,13 +4921,19 @@ def _env_assignment_bad(name, value):
             r"-(?:mod|tags|v|count|run|parallel|timeout)="
             r"|-(?:v|x|a|n)$", tok)
             for tok in value.split())
+    if name in ("HOMEBREW_BREW_GIT_REMOTE",
+                "HOMEBREW_CORE_GIT_REMOTE"):
+        return not re.match(
+            r"https://github\.com/Homebrew/", value)
     if name in ("HOMEBREW_API_DOMAIN",
                 "HOMEBREW_BOTTLE_DOMAIN"):
+        if "github.com" in value:
+            return not re.match(
+                r"https://github\.com/Homebrew/", value)
         return not _url_host_ok(
             value if "://" in value
             else "https://" + value,
-            {"formulae.brew.sh", "ghcr.io",
-             "github.com"})
+            {"formulae.brew.sh", "ghcr.io"})
     if name in ("PROMPT_COMMAND", "PYTHONBREAKPOINT",
                 "PYTHONHOME", "JAVA_HOME", "GEM_HOME",
                 "GEM_PATH", "CARGO_HOME", "RUSTUP_HOME",
@@ -4957,7 +4985,14 @@ def _env_assignment_bad(name, value):
                 "ERL_LIBS", "SDKROOT", "DOCKER_CERT_PATH",
                 "XDG_CONFIG_DIRS", "COMPOSER_HOME",
                 "YARN_NPM_REGISTRY_SERVER",
-                "CARGO_BUILD_RUSTC"):
+                "CARGO_BUILD_RUSTC", "PYTHONINSPECT",
+                "PERLIO", "RUSTDOCFLAGS", "GIT_TRACE2",
+                "LESSSECURE", "IFS", "CDPATH", "PS4",
+                "TF_CLI_ARGS", "DOCKER_CONTENT_TRUST",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "UV_PYTHON_INSTALL_MIRROR",
+                "HOMEBREW_GIT_PATH", "HGEDITOR",
+                "HISTFILE", "MANPATH"):
         return bool(value)
     if name.endswith(("_OPTS", "_OPTIONS")):
         return bool(value)
@@ -4981,7 +5016,8 @@ def _env_assignment_bad(name, value):
                 "PYTHONHTTPSVERIFY"):
         return value.strip().lower() in ("0", "no", "false")
     if name == "GOPROXY":
-        _entries = [e.strip().rstrip("/")
+        _entries = [re.sub(r":443(?=/|$)", "",
+                           e.strip().rstrip("/"))
                     for e in re.split(r"[,|]",
                                       value.lower())]
         return any(e not in (
@@ -4989,8 +5025,9 @@ def _env_assignment_bad(name, value):
             for e in _entries if e)
     if name == "SHELL":
         _sp = value.replace("\\", "/")
-        return "/" in _sp and not _sp.startswith(
-            ("/bin/", "/usr/bin/", "/usr/local/bin/")) \
+        return "/" in _sp and (not _sp.startswith(
+            ("/bin/", "/usr/bin/", "/usr/local/bin/"))
+            or ".." in _sp.split("/")) \
             or _norm_tool(value) not in (
             "bash", "sh", "zsh", "fish", "pwsh",
             "powershell", "dash", "ksh")
@@ -5031,7 +5068,9 @@ def _env_assignment_bad(name, value):
                               r"|--directory|=", value))
     if name in ("LD_PRELOAD", "LD_AUDIT",
                 "DYLD_INSERT_LIBRARIES") and value.startswith(
-            ("/usr/lib/", "/lib/", "/System/Library/")):
+            ("/usr/lib/", "/lib/", "/System/Library/")) \
+            and ".." not in value.replace(
+                "\\", "/").split("/"):
         return False
     if name.startswith(("LD_", "DYLD_", "GIT_CONFIG_")):
         return True
@@ -5159,8 +5198,8 @@ _EDITOR_EXEC_FLAGS = {
                                            "--cmd"},
     "vi": {"-S", "-u", "-s"}, "emacs": {"-l", "--load",
                                         "--script"},
-    "nano": {"--rcfile", "--rcf"}, "code": {"--install-extension"},
-    "hx": {"--config"}, "kak": {"-e", "-s"},
+    "nano": {"--rcfile", "--rcf", "--speller"}, "code": {"--install-extension"},
+    "hx": {"--config"}, "kak": {"-e", "-s", "-p"},
     "micro": {"-config-dir"},
     "ex": {"-c", "-S", "-u"},
     "emacsclient": {"-e", "--eval",
@@ -5173,6 +5212,7 @@ _EDITOR_EXEC_FLAGS["vim"] = {"-S", "-u", "-s", "--cmd",
                             "--remote-send",
                             "--remote-expr"}
 _EDITOR_EXEC_FLAGS["emacs"] = {"-l", "--load", "--script",
+                              "-f", "--funcall",
                               "--init-directory",
                               "--user"}
 _EDITOR_EXEC_FLAGS["hx"] = {"--config", "-c"}
@@ -5180,7 +5220,7 @@ _EDITOR_EXEC_FLAGS["subl"] = {"--command"}
 _EDITOR_EXEC_FLAGS["code"] = {"--install-extension",
                              "--extensionDevelopmentPath",
                              "--extensions-dir",
-                             "--user-data-dir"}
+                             "--user-data-dir", "--add-mcp"}
 # Scoped-wildcard allowlist (default-deny): a `tool args:*`
 # grant lets the caller append anything, so only read-only
 # tools / subcommands whose appended flags cannot write,
@@ -5451,7 +5491,9 @@ def _registry_command_bad(tool, args):
     if tool == "brew" and "tap" in low:
         for a in args:
             if "://" in a:
-                if not _url_host_ok(a, {"github.com"}):
+                if not re.match(
+                        r"https://github\.com/Homebrew/",
+                        a):
                     return True
                 continue
             if "/" in a and not a.startswith("-"):
@@ -5498,7 +5540,11 @@ def _registry_command_bad(tool, args):
                 not in ("cli", "github")
     if tool in ("zypper", "yum-config-manager", "pacman",
                 "xbps-install", "dnf5", "yum", "scoop"):
-        _urls = [a for a in args if "://" in a]
+        _urls = [a for i, a in enumerate(args)
+                 if "://" in a
+                 and not a.startswith("--repofrompath")
+                 and not (i and args[i - 1].startswith(
+                     "--repofrompath"))]
         if _urls and not all(
                 _url_host_ok(u, _OFFICIAL_REGISTRY_HOSTS
                              | {"github.com",
@@ -5509,18 +5555,29 @@ def _registry_command_bad(tool, args):
                                 "dl-cdn.alpinelinux.org"})
                 for u in _urls):
             return True
-        if tool == "pacman" and "-U" in args and _urls:
+        if tool == "pacman" and "-U" in args and _urls \
+                and not all(_url_host_ok(
+                    u, {"geo.mirror.pkgbuild.com",
+                        "mirror.pkgbuild.com",
+                        "archlinux.org"})
+                    for u in _urls):
             return True
     if tool in ("dnf", "dnf5", "yum", "zypper") and any(
             a in ("install", "addrepo", "ar")
             for a in low):
-        _urls = [a for a in args if "://" in a]
+        _urls = [a for i, a in enumerate(args)
+                 if "://" in a
+                 and not a.startswith("--repofrompath")
+                 and not (i and args[i - 1].startswith(
+                     "--repofrompath"))]
         if _urls and not all(
                 _url_host_ok(u, {
                     "download.fedoraproject.org",
                     "mirrors.fedoraproject.org",
                     "dl.fedoraproject.org",
                     "download.docker.com",
+                    "kojipkgs.fedoraproject.org",
+                    "archive.fedoraproject.org",
                     "download.opensuse.org"})
                 for u in _urls):
             return True
@@ -5532,16 +5589,20 @@ def _registry_command_bad(tool, args):
                                      "flathub.org"})
             for a in args):
         return True
-    if tool == "dnf" and any(
+    if tool in ("dnf", "dnf5", "yum") and any(
             a.startswith("--repofrompath") for a in args):
         _rv = [a.split("=", 1)[1] for a in args
                if a.startswith("--repofrompath=")]
         _rv += _flag_values(args, ("--repofrompath",))
         if not _rv or any(
+                "://" not in v or
                 "://" in v and not _url_host_ok(
                     v.split(",", 1)[-1],
                     {"download.fedoraproject.org",
-                                    "dl.fedoraproject.org",
+                     "mirrors.fedoraproject.org",
+                     "dl.fedoraproject.org",
+                     "kojipkgs.fedoraproject.org",
+                     "archive.fedoraproject.org",
                      "download.docker.com"})
                 for v in _rv):
             return True
@@ -5621,6 +5682,36 @@ def _registry_command_bad(tool, args):
         return True
     if tool == "ansible-galaxy" and any(
             "://" in a for a in args):
+        return True
+    if tool in ("apt", "apt-get") and any(
+            "sourcelist" in a.lower()
+            or "verify-peer=false" in a.lower()
+            or "allow-unauthenticated" in a.lower()
+            for a in args):
+        return True
+    if tool == "guix" and any(
+            "substitute-urls" in a or "://" in a
+            and not _url_host_ok(
+                a, {"ci.guix.gnu.org",
+                    "bordeaux.guix.gnu.org"})
+            for a in args):
+        return True
+    if tool == "nix" and any(
+            "substituters" in a for a in args):
+        _urls = [a for a in args if "://" in a]
+        if _urls and not all(
+                _url_host_ok(u, {"cache.nixos.org"})
+                for u in _urls):
+            return True
+    if tool == "snap" and any(
+            a in ("--dangerous", "--proxy") or
+            a.startswith("--proxy=") for a in args):
+        return True
+    if tool == "scoop" and "config" in low and any(
+            "proxy" in a.lower() for a in args):
+        return True
+    if tool == "pacman" and any(
+            a.startswith("--config") for a in args):
         return True
     if tool in ("curl", "wget"):
         if any(a in ("-k", "--insecure",
@@ -5885,6 +5976,15 @@ def _grant_whats(raw):
                     add("an exact exec-flag grant (git "
                         "config " + _key + ") runs "
                         "arbitrary commands")
+            if re.search(
+                    r"--receive-pack|--tree-filter|"
+                    r"\bbisect\s+run\b|ext::|"
+                    r"--template(?:=|\s)|"
+                    r"clone\b[^;\n]*--config(?:=|\s)",
+                    joined):
+                add("an exact exec-flag grant (git "
+                    "receive-pack/filter/template) runs "
+                    "arbitrary commands")
             if "--config-env" in joined or re.search(
                     r"--ext-diff|--textconv|"
                     r"--open-files-in-pager|"
@@ -6066,6 +6166,31 @@ def _grant_whats(raw):
             add("an exact exec-flag grant (" + tool
                 + " editor config/script flag) runs "
                 "arbitrary commands")
+        if tool in ("sh", "bash", "zsh", "fish") and any(
+                a.split("=", 1)[0] in ("--rcfile",
+                                       "--init-file",
+                                       "--login",
+                                       "--interactive",
+                                       "--init-command")
+                or a == "-i" for a in args):
+            add("an exact exec-flag grant (shell rcfile) "
+                "runs arbitrary commands")
+        if tool == "node" and any(
+                a.split("=", 1)[0] in (
+                    "--run", "--experimental-loader")
+                for a in args):
+            add("an inline-code interpreter grant runs "
+                "arbitrary code")
+        if tool == "bun" and any(
+                a.split("=", 1)[0] == "--preload"
+                for a in args):
+            add("an inline-code interpreter grant runs "
+                "arbitrary code")
+        if tool == "java" and any(
+                a.startswith("-javaagent") or a in (
+                    "-cp", "-classpath") for a in args):
+            add("an inline-code interpreter grant runs "
+                "arbitrary code")
         if tool in ("sh", "bash", "zsh") and any(
                 a.split("=", 1)[0] in ("--rcfile",
                                        "--init-file")
@@ -9672,6 +9797,7 @@ def lint_skill(skill_dir):
                 findings.extend(_direct_exec_findings(
                     skill_dir, ref))
     _allowed_raw = fields.get("allowed-tools", "")
+    _allowed_raw = _allowed_raw.replace("\\", "/")
     if _allowed_raw.startswith("\x00non-string:"):
         _allowed_raw = _allowed_raw.split(":", 1)[1]
     # Duplicate keys: loaders disagree first-vs-last, so

