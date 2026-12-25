@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Inline destinations may contain one level of balanced parentheses

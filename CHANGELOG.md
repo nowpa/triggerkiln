@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 — 2026-12-25
+## 0.2.2 — 2026-12-25
 
 - Windows/macOS: a lowercase `skill.md` is now reported with the
   rename hint instead of linting clean — case-insensitive

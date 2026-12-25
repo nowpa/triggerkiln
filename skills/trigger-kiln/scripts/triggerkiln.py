@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Inline destinations may contain one level of balanced parentheses
@@ -896,7 +896,7 @@ def smoke_test(skill_dir):
     so `test` on the wrong directory fails instead of false-green.
     """
     skill_dir = _skill_dir(skill_dir)
-    if not (skill_dir / "SKILL.md").is_file():
+    if not _has_exact_skill_md(skill_dir):
         return 0, [_missing_skill_md(skill_dir)]
     try:
         (skill_dir / "SKILL.md").read_bytes()
