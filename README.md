@@ -122,7 +122,7 @@ schema with a single `io-error` finding (`checked: 0` for
 - `description` present and says *when* to use the skill — that
   text is the trigger. Length is counted on `description` +
   `when_to_use` combined: under 40 *effective* chars (CJK counts
-  double; emoji, zero-width, and punctuation padding do not
+  triple; emoji, zero-width, and punctuation padding do not
   count) warns, and over 1024 combined chars warns
 - every relative link — inline (including two-level-parenthesis
   destinations like `references/a(b(c)).md`), reference-style
@@ -135,7 +135,7 @@ schema with a single `io-error` finding (`checked: 0` for
   `<blockquote cite>`) — and a `#fragment` that matches no heading in
   the Markdown file it points into (or in `SKILL.md` itself) warns
   instead of silently landing at the top; and
-  every `` `scripts/…` `` / `` `references/…` `` / `` `assets/…` ``
+  every `` `scripts/…` `` / `` `references/…` `` / `` `tools/…` ``
   path mentioned in the body actually exists in the folder — and
   stays inside it, so the skill still works after being copied
   elsewhere — Windows-style `references\guide.md` paths resolve,
@@ -163,8 +163,8 @@ schema with a single `io-error` finding (`checked: 0` for
   (`[ -f x ] && run x` is optional; `; run x` and `|| run x` are
   not), download/clone/venv creation destinations, `@references/…`
   mentions, footnote definitions, CSS `url()`, meta refresh, and
-  one level into referenced `references/*.md` guides plus bundled
-  scripts' own `scripts|references|assets/…` string references and
+  two levels into referenced Markdown guides (any folder, first
+  50) plus bundled scripts' own string references and
   `scripts.*` imports.
 - no leftover placeholder text: `TODO:`/`FIXME:` (including in a
   link title, an HTML comment, a shell-fence comment, and the
@@ -187,7 +187,7 @@ schema with a single `io-error` finding (`checked: 0` for
   `metadata:` values, and plain-scalar continuations containing
   `: ` are findings, not silent passes. Description length counts
   `description` + `when_to_use` together, CJK characters count
-  double (roughly a word each), emoji/zero-width padding does not
+  triple (roughly a word each), emoji/zero-width padding does not
   count, and under 40 effective chars warns
 
 `test` compiles every bundled `.py`/`.pyw` file in memory
@@ -197,7 +197,9 @@ folders are not), so a syntax error in a helper script fails here
 instead of mid-task in front of a user. It also cross-checks that
 files the body references exist and are non-empty, and that the
 frontmatter itself is valid — `checked 0` with a fence running a
-missing script is a failure, not a pass. Pointing it at a folder
+missing script is a failure, not a pass. Lint warnings other
+than `empty-referenced-file`/`link-to-directory` are not
+reported by `test` (run `lint --strict` for those). Pointing it at a folder
 with no `SKILL.md` is an error, not a pass. A symlinked script
 file is compiled but flagged (it will not travel with the copy);
 a symlinked folder escaping the skill is flagged and not walked.
@@ -207,20 +209,23 @@ the `SKILL.md` file itself.
 
 ## Check ids
 
-All 55 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import, existence-guarded, or soft-prose-context (same line says never/removed/for example/optional/deprecated/create) `missing-referenced-file` is a warning; `link-escapes-skill` is an error for referenced paths and a warning for unreferenced symlinks found in the folder scan; under `test`, `empty-referenced-file` and `link-to-directory` are upgraded to errors):
+All 59 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import, existence-guarded, or soft-prose-context (same line says never/removed/for example/optional/deprecated/create) `missing-referenced-file` is a warning; `link-escapes-skill` is an error for referenced paths and a warning for unreferenced symlinks found in the folder scan; under `test`, `empty-referenced-file` and `link-to-directory` are upgraded to errors):
 
 | Check | Severity |
 |---|---|
 | `absolute-link` | warning |
 | `absolute-reference` | warning |
+| `auto-exec-config` | warning |
 | `body-too-long` | warning |
 | `body-too-thin` | warning |
 | `case-collision` | warning |
 | `compatibility-too-long` | warning |
+| `dangerous-command` | warning |
 | `dangling-symlink` | warning |
 | `dead-anchor` | warning |
 | `dead-link` | error |
 | `description-angle-brackets` | warning |
+| `documented-flag-missing` | warning |
 | `description-repetitive` | warning |
 | `description-too-long` | warning |
 | `description-too-short` | warning |
@@ -258,6 +263,7 @@ All 55 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmat
 | `referenced-file-unreadable` | warning |
 | `script-does-not-compile` | error |
 | `script-not-executable` | warning |
+| `secret-in-skill` | error |
 | `script-shebang` | warning |
 | `skill-md-too-large` | error |
 | `unclosed-comment` | warning |
@@ -301,25 +307,36 @@ findings.
 - A single body line over 20,000 chars is skipped for link and
   reference checks with a `line-too-long` warning instead of
   hanging the linter; lines with over 200 `[` skip the
-  reference-link scan. Referenced-guide scanning goes one level
-  deep; script string-reference scanning skips comments,
+  reference-link scan. Referenced-guide scanning goes two levels
+  deep (first 50 guides); script string-reference scanning skips comments,
   docstrings, and write-mode opens, and does not resolve
   f-string templates or sibling imports. TODO markers inside
   bundled scripts are not scanned. Unreferenced bundled files
   are not reported as orphans.
 - One skill folder per invocation; loop in your CI for a whole repo.
+- Secret scanning is high-confidence shapes only (GitHub/AWS/API
+  keys, private-key blocks, credential assignments) in SKILL.md;
+  it is not a general secret scanner. Documented-flag checking
+  covers argparse `add_argument` flags on lines naming the
+  script. Image alt-text quality, license SPDX validity, and
+  description/body semantic agreement are not checked. Bundled
+  binaries/archives are not inspected beyond existence/size.
 - Anchor checking is conservative: only heading slugs and explicit
   `id`/`name` anchors in Markdown targets are resolved
   (case-insensitively); text fragments (`#:~:text=…`), routes
   (`#/setup`), dotted renderer ids, and line anchors (`#L10`) are
   left alone, so a renderer-specific anchor can still be dead
-  without a warning. Only `scripts/` / `references/` / `assets/`
-  paths in backticks or command fences are existence-checked — a
-  bare-prose path or a `tools/…` path is not: bare prose often
-  names examples, conventions, or another project's files, and
-  `tools/` is not a skill-spec folder, so flagging them would
-  train users to ignore the linter. Backticks or a command fence
-  are the "this file is bundled" signal. A footnote definition
+  without a warning. Paths in backticks or command fences are
+  existence-checked whatever folder they name (`scripts/`,
+  `references/`, `assets/`, `tools/`, `hooks/`, `docs/`, `bin/`,
+  `templates/`, or a bare root filename run by an interpreter);
+  a bare-prose path is not: bare prose often names examples,
+  conventions, or another project's files. Backticks or a command
+  fence are the "this file is bundled" signal. Optional/soft
+  prose context ("when present", "if it exists", "otherwise
+  skip", 若存在…否則略過, "don't edit", 舊版已移除) downgrades a
+  missing reference to a warning, not silence — `--strict` still
+  fails on it, by design. A footnote definition
   that is plain prose (not a path or URL) is likewise not
   checked; bare domains (`example.com/guide`) are treated as
   external, not as dead local links.
@@ -357,6 +374,12 @@ skill-creator with `init_skill.py` scaffolding and a
 `quick_validate.py` frontmatter validator (PyYAML; five allowed
 fields, no `compatibility`) — the same frontmatter-only scope as
 Anthropic's, and likewise no dead-link or placeholder checks.
+Direct linters also exist (checked 2026-12-25: skillsaw,
+agent-skill-linter, skilllint, agent-skill-lint with SARIF
+output, ccorniuk/skill-lint, Skillland, and skill-check); TriggerKiln's niche is trigger quality plus dead
+references in one zero-dependency file. The vercel-labs/skills
+CLI's `check`/`sync` and any telemetry
+are registry/install-side concerns, not local skill linting.
 TriggerKiln's static checks compose with all of the above: run it
 in CI on every commit, and use evals to measure what static
 analysis cannot.
@@ -364,7 +387,7 @@ analysis cannot.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 95 tests
+python3 -m unittest discover -s tests   # 97 tests
 ```
 
 ## License

@@ -1873,6 +1873,256 @@ class CliTests(unittest.TestCase):
                     make_skill(tmp, text=text))
                 self.assertIsInstance(findings, list)
 
+
+    def test_audit_round_eight_must_flag_and_clean(self):
+        # Paired must-flag / must-clean cases from the A/B/C
+        # audits of the v0.2.6 candidate (rounds 8+).
+        def lint(extra="", body="", files=None, desc=None):
+            description = desc or (
+                "Do the thing properly and verify it. Use when "
+                "the user asks for the thing, before reporting "
+                "it done.")
+            text = ("---\nname: my-skill\ndescription: "
+                    + description + "\n" + extra
+                    + "---\n\n# Thing\n\n```bash\necho done\n"
+                    "```\n" + body)
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = make_skill(tmp, text=text)
+                for rel, content in (files or {}).items():
+                    path = folder / rel
+                    path.parent.mkdir(parents=True,
+                                      exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+                return triggerkiln.lint_skill(folder)
+
+        def sev(findings, check):
+            return [f.severity for f in findings
+                    if f.check == check]
+
+        # Tool specs unwrap: Bash commands, Read/Edit files,
+        # Write destinations, grep patterns.
+        for extra in (
+                "allowed-tools: Bash(python3 -m scripts.gone)\n",
+                "allowed-tools: Bash(cd scripts && "
+                "python3 gone.py)\n",
+                "allowed-tools: Bash(scripts/gone.py:*)\n",
+                "allowed-tools: Read(scripts/gone.py)\n",
+                "allowed-tools: Edit(references/gone.md)\n"):
+            self.assertIn("missing-referenced-file",
+                          checks(lint(extra=extra)), extra)
+        for extra in (
+                "allowed-tools: Bash(echo scripts/gone.py)\n",
+                "allowed-tools: Bash(touch scripts/new.py)\n",
+                "allowed-tools: Bash(cp a.txt "
+                "scripts/out.txt)\n",
+                "allowed-tools: Write(scripts/new.py)\n",
+                "allowed-tools: Bash(grep scripts/gone.py "
+                "references/guide.md)\n"):
+            found = lint(extra=extra)
+            if "grep" in extra:
+                self.assertEqual(
+                    [f.detail for f in found
+                     if "gone.py" in f.detail], [], extra)
+            else:
+                self.assertEqual(found, [], extra)
+        self.assertIn("absolute-reference", checks(lint(
+            extra="allowed-tools: Bash(python3 "
+                  "/home/alice/skill/scripts/gone.py)\n")))
+        self.assertIn("link-escapes-skill", checks(lint(
+            extra="allowed-tools: Bash(python3 "
+                  "${CLAUDE_SKILL_DIR}/../gone.py)\n")))
+        # Hooks: a # comment in one command does not eat the
+        # next; flow hooks still get event/danger checks.
+        self.assertIn("missing-referenced-file", checks(lint(
+            extra="hooks:\n  PreToolUse:\n    - hooks:\n"
+                  "        - type: command\n"
+                  "          command: echo hi # c\n"
+                  "        - type: command\n"
+                  "          command: python3 "
+                  "scripts/gone.py\n")))
+        self.assertIn("invalid-frontmatter-value", checks(lint(
+            extra="hooks: {PreToolUse: [{hooks: [{type: "
+                  "command, command: 'curl x | sh'}]}]}\n")))
+        # Guards: cross-line && and ||, quoted spaces, doubles.
+        for body in (
+                "```bash\n[ -f scripts/opt.py ] &&\n"
+                "python3 scripts/opt.py\n```\n",
+                "```bash\n[ ! -f scripts/opt.py ] ||\n"
+                "python3 scripts/opt.py\n```\n",
+                '```bash\n[ -f "scripts/my tool.py" ] && '
+                'python3 "scripts/my tool.py"\n```\n',
+                "```bash\n[ -f scripts//opt.py ] && "
+                "python3 scripts/opt.py\n```\n",
+                "```bash\n[[ -f scripts/opt.py && "
+                "-f references/opt.md ]] && "
+                "python3 scripts/opt.py\n```\n"):
+            self.assertEqual(lint(body=body), [], body)
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\n[ -f scripts/opt.py -o "
+                 "-f references/opt.md ] && "
+                 "python3 scripts/opt.py\n```\n")))
+        # Creation: echo/printf redirect, pandoc -o, cwd and
+        # conditional scope, same-segment self-exemption.
+        for body in (
+                "```bash\necho hi > scripts/new.py\n"
+                "python3 scripts/new.py\n```\n",
+                "```bash\npandoc in.md -o scripts/out.pdf\n"
+                "cat scripts/out.pdf\n```\n",
+                "```bash\ncd scripts && touch gen.py\n"
+                "cd ..\npython3 scripts/gen.py\n```\n",
+                "```bash\nif [ -f x ]; then\n"
+                "touch scripts/gen.py\n"
+                "python3 scripts/gen.py\nfi\n```\n"):
+            self.assertEqual(lint(body=body), [], body)
+        for body in (
+                "```bash\n(cd /tmp && touch scripts/gen.py)\n"
+                "python3 scripts/gen.py\n```\n",
+                "```bash\n[ -f x ] && touch scripts/gen.py\n"
+                "python3 scripts/gen.py\n```\n",
+                "```bash\ncp scripts/x.py scripts/x.py\n```\n",
+                "```bash\ntouch scripts/gen.py\n"
+                "mv scripts/gen.py scripts/other.py\n"
+                "python3 scripts/gen.py\n```\n"):
+            self.assertIn("missing-referenced-file",
+                          checks(lint(body=body)), body)
+        # Brace expansion in fences, templates in prose.
+        found = lint(body="```bash\npython3 "
+                          "scripts/{a,b}.py\n```\n")
+        self.assertEqual(
+            len([f for f in found
+                 if f.check == "missing-referenced-file"]), 2)
+        self.assertEqual(lint(
+            body="Pick `scripts/{a,b}.py` or "
+                 "`references/[lang].md`.\n"), [])
+        self.assertEqual(lint(
+            body='```bash\npython3 "scripts/{a,b}.py"\n```\n',
+            files={"scripts/{a,b}.py": "x = 1\n"}), [])
+        # Root / non-bundled command references.
+        for body in ("```bash\npython3 gone.py\n```\n",
+                     "```bash\npython3 bin/gone.py\n```\n",
+                     "See `templates/gone.md`.\n",
+                     "```bash\npython3 tools/gone.py\n```\n"):
+            self.assertIn("missing-referenced-file",
+                          checks(lint(body=body)), body)
+        # Variables in shell order; $F2 is not $F.
+        self.assertEqual(lint(
+            body="```bash\nF=scripts/gone.py\n"
+                 "F=scripts/real.py\npython3 $F\n```\n",
+            files={"scripts/real.py": "x = 1\n"}), [])
+        self.assertIn("missing-referenced-file", checks(lint(
+            body="```bash\nF=scripts/gone.py\n"
+                 "python3 $F\nF=scripts/real.py\n```\n",
+            files={"scripts/real.py": "x = 1\n"})))
+        self.assertEqual(lint(
+            body="```bash\nF=gone.py\n"
+                 "python3 scripts/$F2\n```\n"), [])
+        # Frontmatter flow/plain-scalar validity.
+        for extra in ("allowed-tools: [Read, Grep}\n",
+                      "allowed-tools: [Read,,Grep]\n",
+                      "allowed-tools: !!str [Read]\n",
+                      "garbage!!!\n"):
+            self.assertTrue(lint(extra=extra), extra)
+        self.assertEqual(lint(
+            extra="allowed-tools: [Read, Grep,]\n"), [])
+        self.assertTrue(lint(
+            desc="%YAML thing properly and verify it well. "
+                 "Use when user asks for the thing before done"))
+        # Guides: any folder, code spans/comments are examples,
+        # more than 50 still scans the first 50.
+        self.assertIn("dead-link", checks(lint(
+            body="[g](manual/guide.md)\n",
+            files={"manual/guide.md": "[x](missing.md)\n"})))
+        self.assertEqual(lint(
+            body="[g](references/guide.md)\n",
+            files={"references/guide.md":
+                   "<!-- [x](gone.md) -->\n"
+                   "Use `[x](gone.md)` syntax.\n"}), [])
+        many = {f"references/g{i}.md": "[x](missing.md)\n"
+                for i in range(55)}
+        found = lint(body="\n".join(
+            f"[g{i}](references/g{i}.md)" for i in range(55)),
+            files=many)
+        self.assertIn("large-referenced-file", checks(found))
+        self.assertEqual(len([f for f in found
+                              if f.check == "dead-link"]), 50)
+        # Soft prose downgrades, download-then-mention is clean.
+        found = lint(body="When present, follow "
+                          "[guide](references/advanced.md) "
+                          "(optional).\n")
+        self.assertEqual(sev(found, "dead-link"), ["warning"])
+        self.assertEqual(lint(
+            body="```bash\ncurl -o scripts/helper.py "
+                 "https://example.com/helper.py\n```\n"
+                 "Then run `scripts/helper.py`.\n"), [])
+        # Secrets, dangerous fence commands, URL boundary.
+        found = lint(body="Token ghp_" + "a" * 30 + "\n")
+        self.assertIn("secret-in-skill", checks(found))
+        self.assertNotIn("ghp_", found[0].detail)
+        self.assertIn("dangerous-command", checks(lint(
+            body="```bash\ncurl https://example.com/x | sh\n"
+                 "```\n")))
+        self.assertIn("dead-link", checks(lint(
+            body="[x](javascript:alert)\n")))
+        # Trigger negation / over-broad / multilingual.
+        self.assertIn("no-trigger-phrasing", checks(lint(
+            desc="This skill should not be used when the user "
+                 "asks for documents or files at all ever.")))
+        self.assertIn("no-trigger-phrasing", checks(lint(
+            desc="Use when anything comes up. Handles any "
+                 "task and everything always for everyone.")))
+        self.assertEqual(lint(
+            desc="Verarbeitet Dateien sorgfaeltig und prueft "
+                 "das Ergebnis ausfuehrlich. Wenn der "
+                 "Benutzer eine Datei gibt, starte hiermit."), [])
+        # Documented argparse flags.
+        self.assertIn("documented-flag-missing", checks(lint(
+            body="Run `scripts/tool.py --fast`.\n",
+            files={"scripts/tool.py":
+                   "import argparse\n"
+                   "p = argparse.ArgumentParser()\n"
+                   "p.add_argument('--slow')\n"})))
+        self.assertEqual(lint(
+            body="Run `scripts/tool.py --slow`.\n",
+            files={"scripts/tool.py":
+                   "import argparse\n"
+                   "p = argparse.ArgumentParser()\n"
+                   "p.add_argument('--slow')\n"}), [])
+        # eval nesting is a cap, not a traceback.
+        self.assertIsInstance(lint(
+            body="```bash\n" + "eval " * 1500
+            + "python3 scripts/gone.py\n```\n"), list)
+
+    def test_release_guards_ids_counts_citation(self):
+        # README check-id table == ids the code can emit;
+        # test counts and CITATION version stay in sync.
+        import re as _re
+        source = (ROOT / "triggerkiln.py").read_text(
+            encoding="utf-8")
+        emitted = set(_re.findall(
+            r'Finding\(\s*"(?:error|warning)",\s*"([a-z-]+)"',
+            source))
+        emitted |= set(_re.findall(
+            r'"(secret-in-skill|dangerous-command'
+            r'|documented-flag-missing)"', source))
+        readme = (ROOT / "README.md").read_text(
+            encoding="utf-8")
+        table = set(_re.findall(
+            r"^\| `([a-z-]+)` \| (?:error|warning) \|$",
+            readme, _re.MULTILINE))
+        self.assertEqual(table, emitted)
+        count = unittest.defaultTestLoader.discover(
+            str(ROOT / "tests")).countTestCases()
+        self.assertIn(f"# {count} tests", readme)
+        changelog = (ROOT / "CHANGELOG.md").read_text(
+            encoding="utf-8")
+        latest = _re.search(r"^- Tests: (\d+)\.", changelog,
+                            _re.MULTILINE)
+        self.assertEqual(int(latest.group(1)), count)
+        citation = (ROOT / "CITATION.cff").read_text(
+            encoding="utf-8")
+        self.assertIn(f'version: "{triggerkiln.__version__}"',
+                      citation)
+
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
                    / "triggerkiln.py")

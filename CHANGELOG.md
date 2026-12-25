@@ -59,6 +59,24 @@
   verification steps, and an honest competitor table
   (vercel-labs/skills scaffold/config, skill-creator
   evals/benchmarks, openai/skills quick_validate). CI adds macOS.
+- Audit rounds 8+ (A/B/C audits of the candidate): tool-spec
+  unwrapping (`Bash(…)` commands, `Read`/`Edit` files, `Write`
+  destinations, grep patterns), hooks `command:` chunks and
+  flow-form event/danger checks, absolute/escaping references
+  in allowed-tools/hooks, cross-line `&&`/`||` guards, quoted
+  and double-slash guard paths, echo/printf redirect and
+  pandoc `-o` creation, conditional/cwd-scoped creation with
+  same-segment self-exemption removed, brace expansion in
+  fences (templates in prose), root/`bin/`/`tools/`/`hooks/`/
+  `docs/`/`templates/` references, shell-order variables,
+  flow-bracket mismatch and plain-scalar indicators, guides in
+  any folder (first 50 scanned, code spans/comments blanked),
+  soft-prose downgrade for dead links, secret-shape errors
+  with redacted details, dangerous fence commands, script/data
+  URL and credential-URL warnings, documented argparse flags,
+  trigger negation/over-broad/multilingual (Wenn/Quand/когда/
+  כאשר/เมื่อ/…), `init` ancestor-symlink refusal and random
+  exclusive temp file.
 - Audit round 7 (A/B/C static audits of the candidate):
   nested frontmatter containers (`effort: {level: high}`,
   `metadata` list-of-maps, deep duplicate keys/aliases/merge
@@ -84,7 +102,7 @@
   `metadata:`); oversized SKILL.md/guide/compile inputs are
   capped instead of read whole; referenced JSON rejects
   NaN/Infinity/BOM and deep nesting without crashing.
-- Tests: 94.
+- Tests: 97.
 
 ## 0.2.5 — 2026-12-25
 
