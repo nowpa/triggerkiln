@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+## 0.2.6 — unreleased
+
+- Command fences: heredoc bodies are content, not commands;
+  existence guards scope to their `&&` chain / `if…fi` block
+  (`;` and `||` after a guard run unconditionally, cross-line
+  guards work); download/clone/venv/`--output` destinations are
+  creations; `cd` bare-file checks cover pwsh/jq/grep/deno/bun/
+  cmd forms and more shell fence languages (dash/ksh/csh/nu/…);
+  skill-dir variables resolve in Unix, PowerShell
+  (`$env:CLAUDE_SKILL_DIR\…`), and cmd (`%CLAUDE_SKILL_DIR%\…`)
+  forms; literal `DIR=scripts` assignments and path-splitting
+  continuations resolve; indented command blocks are checked;
+  directly-run scripts need +x and a usable shebang.
+- References: `allowed-tools`/`hooks` script references, `@path`
+  mentions, footnote definitions, CSS `url()`, meta refresh,
+  `<base href>`, one level into referenced guides (links resolve
+  relative to the guide), and bundled scripts' own string
+  references / `scripts.*` imports are checked. Directory,
+  empty, FIFO, oversized, unreadable, non-UTF-8, and invalid-JSON
+  link targets warn or error instead of passing on existence.
+  Symlink escapes are caught through globs, module packages, and
+  `SKILL.md` itself. Anchor slugs handle emphasis, reference
+  links, multi-line setext headings, and GitHub duplicate
+  suffixes; comment/`data-id` phantom anchors no longer count.
+  Inline/reference/badge images no longer false-positive as
+  undefined references.
+- Frontmatter: typed values in string/bool fields, block-sequence
+  and timestamp descriptions, `!!int` tags, undefined aliases,
+  tab separation, indented duplicate keys, invalid nested
+  `metadata:`, plain-scalar continuations with `: `, and YAML
+  `\x` escapes (valid, previously rejected) are handled.
+  Trigger phrasing covers imperative forms (Nutze/Gebruik/
+  Utilisez…) and simplified Chinese; repetitive descriptions
+  warn; emoji/zero-width padding does not count toward length.
+- Placeholders: line-leading `TODO write …`, `TBD.`, lorem
+  ipsum, `[insert … here]`, `{{placeholder}}`, `**TODO**`,
+  `[TODO]`, HTML-comment and shell-fence TODOs, "Coming soon.",
+  `Replace me`, 待補/待填, and `YOUR_TOKEN` names are caught,
+  while TODO-handling topic forms stay clean.
+- `test` cross-checks referenced files and frontmatter validity
+  (no more `checked 0` false green), bounds symlink traversal,
+  reports walk errors, catches compiler RecursionError, and
+  `--format json` includes `checked`. Non-UTF-8 filenames no
+  longer produce lone-surrogate JSON.
+- `init` quotes the skeleton name (YAML-typed names like `123`
+  lint clean), rejects newline/reserved names, refuses
+  hardlinked targets, warns on weak `--description`, creates no
+  empty `scripts/`, and prints a next-step command pointing at
+  the actual script path.
+- Pathological lines over 20,000 chars warn `line-too-long`
+  instead of hanging; thousands of links lint in linear time.
+  Invalid glob patterns are findings, not crashes.
+- Examples/docs: `examples/good-skill` checker now really
+  verifies CSV totals; the bundled skill documents its working
+  directory and direct blob/raw links; README gains the full
+  check-id list, exit-code and JSON-schema tables, release-zip
+  verification steps, and an honest competitor table
+  (vercel-labs/skills scaffold/config, skill-creator
+  evals/benchmarks, openai/skills quick_validate). CI adds macOS.
+- Tests: 93.
+
 ## 0.2.5 — 2026-12-25
 
 - Commands that change directory first are checked where they

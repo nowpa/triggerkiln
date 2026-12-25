@@ -11,7 +11,8 @@ skills and lints existing ones for the quiet breakage in between:
 invalid names, trigger descriptions too vague to fire, dead links,
 referenced scripts that were never copied, leftover TODOs.
 
-Zero dependencies — Python 3.9+ standard library only. No network,
+Zero dependencies — Python 3.9+ standard library only (CI tests
+3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS). No network,
 no telemetry, your files never leave your machine.
 
 ## See it in 10 seconds
@@ -44,12 +45,25 @@ stdout, in the same findings schema) — drop it in CI or a pre-commit
 hook so broken skills
 never ship. Prefer not to clone? Each
 [release](https://github.com/nowpa/triggerkiln/releases) attaches a
-zip plus its `.sha256` checksum.
+zip plus its `.sha256` checksum:
+
+```bash
+# download triggerkiln-X.Y.Z.zip and .zip.sha256 from the release, then:
+sha256sum -c triggerkiln-X.Y.Z.zip.sha256   # Linux/macOS
+# Windows PowerShell: Get-FileHash triggerkiln-X.Y.Z.zip -Algorithm SHA256
+unzip triggerkiln-X.Y.Z.zip
+cd triggerkiln-X.Y.Z
+python3 triggerkiln.py lint examples/broken-skill
+```
+
+Release zips also carry a GitHub build-provenance attestation
+(`gh attestation verify triggerkiln-X.Y.Z.zip --repo nowpa/triggerkiln`).
 
 ## Usage
 
 ```bash
-python3 triggerkiln.py init my-new-skill            # scaffold SKILL.md
+python3 triggerkiln.py init my-new-skill            # scaffold ./my-new-skill/SKILL.md
+python3 triggerkiln.py init my-new-skill --dir path/to/skills --description "Use when …"
 python3 triggerkiln.py lint path/to/skill-folder    # validate a skill
 python3 triggerkiln.py lint path/to/skill --strict  # warnings fail too
 python3 triggerkiln.py lint path/to/skill --format json
@@ -60,9 +74,30 @@ python3 triggerkiln.py --version
 
 (On Windows, use `python` or `py` if `python3` is not on PATH.)
 
-`init` refuses to overwrite an existing `SKILL.md` (pass `--force`)
-and rejects names agents cannot match. The generated skeleton passes
-`lint` with no errors — only TODO warnings until you fill it in.
+`init` creates `./<name>/SKILL.md` in the current directory (or
+under `--dir`) and nothing else. It refuses to overwrite an
+existing `SKILL.md` (pass `--force`; symlinked or hardlinked
+targets are refused even then) and rejects names agents cannot
+match, including Windows reserved names. The generated skeleton
+passes `lint` with no errors — only TODO warnings until you fill
+it in. A `--description` that is short, placeholder, or missing
+trigger phrasing warns on stderr at creation time.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Clean, or warnings only (`lint` without `--strict`) |
+| 1 | Errors found; warnings under `--strict`; `test` failures including a missing `SKILL.md` |
+| 2 | Usage/IO error: bad path, invalid `init` name, existing skeleton without `--force`, bad flags |
+
+With `--format json`, stdout is one JSON object:
+`{"skill": <path as given>, "errors": n, "warnings": n,
+"findings": [{"severity", "check", "detail", "line"}, …]}` —
+`line` is 1-based or `null`. `test --format json` adds
+`"checked": n` (Python files compiled), so a clean run that
+checked nothing is distinguishable from one that checked ten.
+IO failures keep the same schema with a single `io-error` finding.
 
 `lint` checks:
 
@@ -105,23 +140,115 @@ and rejects names agents cannot match. The generated skeleton passes
   is not a bundled reference, and non-shell fences
   (```` ```python ````, ```` ```json ````, no language) showing a
   path are examples, not commands. Append `triggerkiln:ignore` to a
-  line to exempt it from every check.
-- no leftover `TODO` / placeholder text — including in a link
-  title (`[guide](references/guide.md "TODO: fill")`); append
-  `triggerkiln:ignore` to a line to exempt it — at least one
-  copyable code example (an empty, whitespace-only, or
-  comment-only fence and an empty `<pre>` do not count), a
-  non-empty body, and a body under 500
-  lines (move the rest to
-  `references/`)
+  body line to exempt that line from the body checks (it does not
+  affect frontmatter or whole-skill checks). The scan also covers
+  `allowed-tools`/`hooks` script references, `paths:` globs,
+  heredoc bodies (content, not commands), existence-guard scope
+  (`[ -f x ] && run x` is optional; `; run x` and `|| run x` are
+  not), download/clone/venv creation destinations, `@references/…`
+  mentions, footnote definitions, CSS `url()`, meta refresh, and
+  one level into referenced `references/*.md` guides plus bundled
+  scripts' own `scripts|references|assets/…` string references and
+  `scripts.*` imports.
+- no leftover placeholder text: `TODO:`/`FIXME:` (including in a
+  link title, an HTML comment, a shell-fence comment, and the
+  description/`when_to_use`), line-leading `TODO write …`,
+  `TBD.`, lorem ipsum, `[insert … here]`, `{{placeholder}}`,
+  `<your-name>`, `**TODO**`, `[TODO]`, "Coming soon." on its own
+  line, `Replace me`, 待補/待填, and `YOUR_TOKEN`-style names in
+  command fences — while a finished skill *about* TODO handling
+  (`## TODO: handling`, "flag TODO: comments", `` `TODO:` `` in
+  backticks) stays clean; put teaching examples in backticks or a
+  fence, or append `triggerkiln:ignore` to the line
+- at least one copyable code example (an empty, whitespace-only,
+  or comment-only fence and an empty `<pre>` do not count), a
+  non-empty body, and a body of at most 500 lines (exactly 500 is
+  clean; only body lines count — move the rest to `references/`)
+- frontmatter types: `license: 123`, `model: [opus]`,
+  `user-invocable: "false"`, a block-sequence or timestamp
+  description, `!!int`-tagged values, undefined aliases, tab
+  separation, duplicate keys (including indented), invalid nested
+  `metadata:` values, and plain-scalar continuations containing
+  `: ` are findings, not silent passes. Description length counts
+  `description` + `when_to_use` together, CJK characters count
+  double (roughly a word each), emoji/zero-width padding does not
+  count, and under 40 effective chars warns
 
-`test` compiles every bundled `.py` file in memory (nothing is
-written into your skill folder), so a syntax error in a helper
-script fails here instead of mid-task in front of a user. Pointing
-it at a folder with no `SKILL.md` is an error, not a pass.
+`test` compiles every bundled `.py`/`.pyw` file in memory
+(nothing is written into your skill folder; `__pycache__`,
+`.venv`, `venv`, `node_modules`, and `.git` are skipped, hidden
+folders are not), so a syntax error in a helper script fails here
+instead of mid-task in front of a user. It also cross-checks that
+files the body references exist and are non-empty, and that the
+frontmatter itself is valid — `checked 0` with a fence running a
+missing script is a failure, not a pass. Pointing it at a folder
+with no `SKILL.md` is an error, not a pass. A symlinked script
+file is compiled but flagged (it will not travel with the copy);
+a symlinked folder escaping the skill is flagged and not walked.
 
 `lint` and `test` accept the skill folder, `.` from inside it, or
 the `SKILL.md` file itself.
+
+## Check ids
+
+All 54 rule ids `lint`/`test` can emit (a few vary by context: `invalid-frontmatter-type` is an error for `license`, a warning elsewhere; an optional-import `missing-referenced-file` is a warning):
+
+| Check | Severity |
+|---|---|
+| `absolute-link` | warning |
+| `absolute-reference` | warning |
+| `body-too-long` | warning |
+| `body-too-thin` | warning |
+| `case-collision` | warning |
+| `compatibility-too-long` | warning |
+| `dangling-symlink` | warning |
+| `dead-anchor` | warning |
+| `dead-link` | error |
+| `description-angle-brackets` | warning |
+| `description-repetitive` | warning |
+| `description-too-long` | warning |
+| `description-too-short` | warning |
+| `duplicate-frontmatter-key` | warning |
+| `empty-body` | error |
+| `empty-bundled-dir` | warning |
+| `empty-referenced-file` | warning |
+| `frontmatter` | error |
+| `invalid-compatibility` | error |
+| `invalid-description` | error |
+| `invalid-encoding` | error |
+| `invalid-frontmatter` | error |
+| `invalid-frontmatter-type` | warning |
+| `invalid-frontmatter-value` | warning |
+| `invalid-metadata` | error |
+| `invalid-name` | error |
+| `io-error` | error |
+| `large-referenced-file` | warning |
+| `line-too-long` | warning |
+| `link-escapes-skill` | error |
+| `link-to-directory` | warning |
+| `link-via-parent-folder` | warning |
+| `missing-description` | error |
+| `missing-name` | error |
+| `missing-referenced-file` | error |
+| `missing-skill-md` | error |
+| `name-dir-mismatch` | warning |
+| `nested-skill-md` | warning |
+| `no-example` | warning |
+| `no-trigger-phrasing` | warning |
+| `not-regular-file` | warning |
+| `placeholder-left` | warning |
+| `referenced-file-encoding` | warning |
+| `referenced-file-invalid-json` | warning |
+| `referenced-file-unreadable` | warning |
+| `script-does-not-compile` | error |
+| `script-not-executable` | warning |
+| `script-shebang` | warning |
+| `unclosed-comment` | warning |
+| `unclosed-fence` | warning |
+| `undefined-reference` | error |
+| `unknown-frontmatter-key` | warning |
+| `windows-reserved-name` | warning |
+| `windows-unsafe-name` | warning |
 
 ## Use it as an agent skill
 
@@ -136,15 +263,29 @@ findings.
 
 - Frontmatter parsing is a deliberately small YAML subset
   (`key: value`, quotes including multi-line, folded `>` blocks,
-  flow collections) — exotic YAML such as nested maps under
-  `metadata:` is read shallowly, not validated.
+  flow collections, anchors/aliases, `!!str` tags) checked against
+  the agentskills.io specification as of 2026-12-25. Known loader
+  keys beyond the spec's six fields (`model`, `hooks`,
+  `when_to_use`, …) are accepted silently — strict spec loaders
+  reject them; unknown keys warn. Exotic YAML beyond the subset
+  is read shallowly.
 - Trigger-quality checks are heuristics (length, "use when" phrasing);
   they catch empty descriptions, not subtly wrong ones. Only real
   usage tells you whether a skill triggers at the right moments.
-- `test` compiles bundled `.py` scripts (including in hidden
-  folders); it does not execute them, and non-Python scripts
-  (`.sh`, `.js`, shebang files) are not syntax-checked. Running
-  unknown skill code is your call, not a linter's.
+- `test` compiles bundled `.py`/`.pyw` scripts (including in
+  hidden folders); it does not execute them, and non-Python
+  scripts (`.sh`, `.js`, shebang files) are not syntax-checked.
+  Running unknown skill code is your call, not a linter's.
+  `script-not-executable`/`script-shebang` are POSIX-only checks.
+- A single body line over 20,000 chars is skipped for link and
+  reference checks with a `line-too-long` warning instead of
+  hanging the linter; lines with over 200 `[` skip the
+  reference-link scan. Referenced-guide scanning goes one level
+  deep; script string-reference scanning skips comments,
+  docstrings, and write-mode opens, and does not resolve
+  f-string templates or sibling imports. TODO markers inside
+  bundled scripts are not scanned. Unreferenced bundled files
+  are not reported as orphans.
 - One skill folder per invocation; loop in your CI for a whole repo.
 - Anchor checking is conservative: only heading slugs and explicit
   `id`/`name` anchors in Markdown targets are resolved
@@ -179,16 +320,26 @@ trigger, and do its links still work?" — they compose, not compete.
 
 | | TriggerKiln | [skills-ref](https://github.com/agentskills/agentskills/tree/main/skills-ref) (official) | [anthropics/skills](https://github.com/anthropics/skills/tree/main/skills/skill-creator) skill-creator | [vercel-labs/skills](https://github.com/vercel-labs/skills) CLI |
 |---|---|---|---|---|
-| Job | Scaffold + lint + script compile check | Spec validation (self-described demonstration, not production) | Scaffold + validate + package | Install/distribute |
-| Dead links / missing files / placeholders / trigger heuristics | Yes | No (validator checks frontmatter + name/folder) | No (its `quick_validate.py` checks frontmatter only) | No |
+| Job | Scaffold + lint + script compile check | Spec validation (self-described demonstration, not production) | Scaffold + validate + package + evals/benchmarks + description optimization | Install/distribute + scaffold template + config validation |
+| Scaffold | Yes (`init`, lint-clean skeleton) | No | Yes | Yes (`npx skills init`, template only) |
+| Dead links / missing files / placeholders / trigger heuristics | Yes | No (validator checks frontmatter + name/folder) | No (its `quick_validate.py` checks frontmatter only; trigger quality is measured by running evals, not statically) | No (`npx skills config` validates its own YAML config, not a skill) |
 | Packaging / installing | No | No | Yes (`.skill` zip) | Yes (`npx skills add`) |
 | Runtime | Python 3.9+, zero deps, single file, offline | Python 3.11+, install required (click, StrictYAML) | Python + PyYAML | Node.js ≥22.20 (`npx` fetch needs network) |
-| CI | Exit 0/1/2, `--strict`, JSON | CLI validate | Script exit codes | Not a validator |
+| CI | Exit 0/1/2, `--strict`, JSON | CLI validate | Script exit codes | Not a skill validator |
+
+[openai/skills](https://github.com/openai/skills) ships its own
+skill-creator with `init_skill.py` scaffolding and a
+`quick_validate.py` frontmatter validator (PyYAML; five allowed
+fields, no `compatibility`) — the same frontmatter-only scope as
+Anthropic's, and likewise no dead-link or placeholder checks.
+TriggerKiln's static checks compose with all of the above: run it
+in CI on every commit, and use evals to measure what static
+analysis cannot.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 77 tests
+python3 -m unittest discover -s tests   # 93 tests
 ```
 
 ## License

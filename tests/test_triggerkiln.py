@@ -166,7 +166,7 @@ class LintTests(unittest.TestCase):
                              {"dead-link", "link-escapes-skill"})
             dead = [f.detail for f in findings
                     if f.check == "dead-link"]
-            self.assertEqual(len(dead), 2, dead)  # guide + html only
+            self.assertEqual(len(dead), 3, dead)  # guide + html + footnote
 
     def test_tilde_and_longer_fences_are_examples_not_links(self):
         # A ~~~ fence, and a ```` fence showing ``` examples, are
@@ -425,10 +425,16 @@ class P1RegressionTests(unittest.TestCase):
                 self.skipTest("symlinks unavailable")
             checked, findings = triggerkiln.smoke_test(folder)
             self.assertEqual(checked, 1)
+            # Compiled (bounded single file) but flagged: the
+            # symlink will not travel with the copied skill.
             self.assertEqual(checks(findings),
-                             {"script-does-not-compile"})
+                             {"script-does-not-compile",
+                              "link-escapes-skill"})
             outside.write_text("x = 1\n", encoding="utf-8")
-            self.assertEqual(triggerkiln.smoke_test(folder), (1, []))
+            checked, findings = triggerkiln.smoke_test(folder)
+            self.assertEqual(checked, 1)
+            self.assertEqual(checks(findings),
+                             {"link-escapes-skill"})
 
 
     def test_placeholder_description_warns(self):
@@ -1292,6 +1298,415 @@ class CliTests(unittest.TestCase):
             plain = self.run_cli(command, str(ROOT / "no-such-dir"))
             self.assertEqual(plain.returncode, 2)
             self.assertIn("no such file", plain.stderr)
+
+
+    def lint_extra(self, extra, setup=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(
+                tmp, text=GOOD.format(name="my-skill") + extra)
+            if setup:
+                setup(folder)
+            return triggerkiln.lint_skill(folder)
+
+    def test_heredoc_guard_scope_and_creation_destinations(self):
+        # Heredoc bodies are file content, not commands; the
+        # command after the delimiter still runs.
+        clean = ("\n```bash\ncat <<'EOF'\npython3 scripts/gone.py\n"
+                 "EOF\necho done\n```\n")
+        self.assertEqual(self.lint_extra(clean), [])
+        flagged = clean.replace("echo done",
+                                "python3 scripts/gone.py")
+        self.assertIn("missing-referenced-file",
+                      checks(self.lint_extra(flagged)))
+        # Existence guards scope to their && chain / if block:
+        # `;` and `||` after a guard run unconditionally.
+        for body, expect in (
+                ("[ -f scripts/opt.py ] && python3 scripts/opt.py",
+                 False),
+                ("[ -f scripts/opt.py ] && python3 scripts/opt.py"
+                 "; python3 scripts/opt.py", True),
+                ("[ -f scripts/opt.py ] || python3 scripts/opt.py",
+                 True),
+                ("if [ -f scripts/opt.py ]; then\n"
+                 "  python3 scripts/opt.py\nfi", False),
+                ("if [ -f scripts/opt.py ]; then\n"
+                 "  python3 scripts/opt.py\nfi\n"
+                 "python3 scripts/opt.py", True),
+                ("[ -f scripts/opt.py ] && \\\n"
+                 "  python3 scripts/opt.py", False)):
+            found = self.lint_extra(f"\n```bash\n{body}\n```\n")
+            self.assertEqual(
+                "missing-referenced-file" in checks(found), expect,
+                body)
+        # Download/clone/venv destinations are created, not read;
+        # an upload source still must exist.
+        created = ("\n```bash\n"
+                   "curl -o scripts/dl.py https://example.com/x.py\n"
+                   "wget -O references/f.md https://example.com/f\n"
+                   "git clone https://example.com/r.git "
+                   "scripts/vendor\n"
+                   "python3 -m venv scripts/venv\n```\n")
+        self.assertEqual(self.lint_extra(created), [])
+        upload = created.replace(
+            "curl -o scripts/dl.py https://example.com/x.py",
+            "curl -T scripts/gone.py https://example.com/up")
+        self.assertIn("missing-referenced-file",
+                      checks(self.lint_extra(upload)))
+
+    def test_cd_bare_files_fence_langs_and_skill_dir_variants(self):
+        for body in ("cd scripts && pwsh gone.ps1",
+                     "cd scripts && jq . gone.json",
+                     "cd references && grep -r needle gone.md",
+                     "cd scripts && grep -f patterns.txt real.py"):
+            found = self.lint_extra(f"\n```bash\n{body}\n```\n")
+            self.assertIn("missing-referenced-file", checks(found),
+                          body)
+        for lang in ("dash", "ksh", "csh", "nu", "xonsh"):
+            found = self.lint_extra(
+                f"\n```{lang}\npython3 scripts/gone.py\n```\n")
+            self.assertIn("missing-referenced-file", checks(found),
+                          lang)
+        for body in ("python3 ${CLAUDE_SKILL_DIR:-.}/scripts/gone.py",
+                     "python3 $CLAUDE_SKILL_DIR\\scripts\\gone.py"):
+            found = self.lint_extra(f"\n```bash\n{body}\n```\n")
+            self.assertIn("missing-referenced-file", checks(found),
+                          body)
+        found = self.lint_extra(
+            "\n[x](${CLAUDE_SKILL_DIR}/references/gone.md)\n")
+        self.assertIn("dead-link", checks(found))
+
+    def test_placeholder_forms_and_legal_counterparts(self):
+        for extra in ("\n- TODO write the steps\n", "\n- TBD.\n",
+                      "\nLorem ipsum dolor sit amet.\n",
+                      "\nFill [insert your name here].\n",
+                      "\nUse {{placeholder}} and {{your_name}}.\n",
+                      "\n**TODO**\n", "\n[TODO]\n",
+                      "\n## TODO\n",
+                      "\n<!-- TODO: hidden note -->\n",
+                      "\n```bash\n# TODO: real command\n```\n"):
+            self.assertIn("placeholder-left",
+                          checks(self.lint_extra(extra)), extra)
+        for extra in ("\n## TODO handling\nFlag FIXME comments.\n",
+                      "\nA {{name}} template and <x> math.\n",
+                      "\nPress the [Insert] key.\n",
+                      "\n```python\n# TODO: example comment\n```\n"):
+            self.assertEqual(self.lint_extra(extra), [], extra)
+
+    def test_frontmatter_types_and_yaml_edges(self):
+        def lint_fm(extra_fm, desc=None):
+            text = ("---\nname: my-skill\ndescription: "
+                    + (desc or "Do the thing properly. Use when "
+                       "the user asks for the thing to be done.")
+                    + "\n" + extra_fm
+                    + "---\n\n# Thing\n\n```bash\necho done\n```\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                return triggerkiln.lint_skill(
+                    make_skill(tmp, text=text))
+        for fm, check in (
+                ("license: 123\n", "invalid-frontmatter-type"),
+                ("model: [opus]\n", "invalid-frontmatter-type"),
+                ("user-invocable: \"false\"\n",
+                 "invalid-frontmatter-type"),
+                ("when_to_use: [when asked]\n",
+                 "invalid-frontmatter-type"),
+                ("metadata:\n  a: [unclosed\n",
+                 "invalid-frontmatter"),
+                ("metadata:\n  a: 1\n  a: 2\n",
+                 "invalid-frontmatter"),
+                ("license:\tMIT\n", "invalid-frontmatter"),
+                ("agent: *undefined\n", "invalid-frontmatter")):
+            self.assertIn(check, checks(lint_fm(fm)), fm)
+        # Legal forms stay clean: YAML \\x escape, !!str tag,
+        # allowed-tools list, calver version.
+        self.assertEqual(lint_fm(
+            "allowed-tools: [Read, Grep]\nversion: 2026-12-25\n",
+            desc='"Use \\x41 when the user asks for the thing '
+                 'to be done properly."'), [])
+        self.assertEqual(lint_fm(
+            "", desc="!!str Use when the user asks for the thing "
+                     "to be done properly today"), [])
+        for desc in ("2026-12-25", '!!int "123"'):
+            self.assertIn("invalid-description",
+                          checks(lint_fm(
+                              "when_to_use: Use when the user asks "
+                              "for the thing to be done properly\n",
+                              desc=desc)), desc)
+        # Block sequence description and plain-scalar continuation
+        # with a colon are not trigger text / not valid YAML.
+        seq = ("---\nname: my-skill\ndescription:\n"
+               "  - Use when the user asks for the thing properly\n"
+               "---\n\n# T\n\n```bash\necho done\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("invalid-description", checks(
+                triggerkiln.lint_skill(make_skill(tmp, text=seq))))
+        cont = seq.replace(
+            "description:\n  - Use when the user asks for the "
+            "thing properly",
+            "description: Use when the user asks for the thing\n"
+            "  properly: with a colon in the continuation")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("invalid-description", checks(
+                triggerkiln.lint_skill(make_skill(tmp, text=cont))))
+        # Indented duplicate keys are duplicates.
+        dup = ("---\n  name: my-skill\n  description: Do it. "
+               "Use when the user asks for the thing properly.\n"
+               "  license: MIT\n  license: Apache\n---\n\n# T\n"
+               "\n```bash\necho done\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("duplicate-frontmatter-key", checks(
+                triggerkiln.lint_skill(make_skill(tmp, text=dup))))
+
+    def test_trigger_imperative_and_simplified_chinese(self):
+        for desc in (
+                "Nutze diese Fähigkeit, wenn der Benutzer eine "
+                "Prüfung der Links in einer Skill verlangt.",
+                "Gebruik deze skill wanneer de gebruiker om een "
+                "controle van links in een skill vraagt.",
+                "当用户要求检查技能链接时使用此技能来验证所有引用文件。",
+                "用于检查技能文件中的死链接和缺失脚本，确保技能正常。"):
+            text = ("---\nname: my-skill\ndescription: " + desc
+                    + "\n---\n\n# T\n\n```bash\necho done\n```\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertNotIn(
+                    "no-trigger-phrasing",
+                    checks(triggerkiln.lint_skill(
+                        make_skill(tmp, text=text))), desc)
+
+    def test_anchor_slug_phantom_and_html_destinations(self):
+        extra = ("\n## _Setup_ [Guide][g]\n\n[g]: references/"
+                 "guide.md\n\n[a](#setup-guide)\n")
+        def setup(folder):
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text("# G\n")
+        self.assertEqual(self.lint_extra(extra, setup), [])
+        dup = ("\n## Setup\n\n## Setup\n\n## Setup 1\n\n"
+               "[a](#setup-1-1)\n")
+        self.assertEqual(self.lint_extra(dup), [])
+        phantom = ("\n<!-- <a id=\"x\"> -->\n"
+                   "<div data-id=\"z\"></div>\n"
+                   "[a](#x) [b](#z)\n")
+        self.assertIn("dead-anchor",
+                      checks(self.lint_extra(phantom)))
+        setext = ("\nSetup steps\ncontinued here\n"
+                  "============\n\n[a](#setup-steps-continued-here)\n")
+        self.assertEqual(self.lint_extra(setext), [])
+        html = ('\n<link imagesrcset="assets/dead.png 1x">\n'
+                '<svg><use xlink:href="assets/dead.svg#x"></use>'
+                '</svg>\n<img usemap="#deadmap">\n'
+                '<a ping="references/dead.md" '
+                'href="references/guide.md">x</a>\n')
+        found = self.lint_extra(html, setup)
+        self.assertIn("dead-link", checks(found))
+        self.assertIn("dead-anchor", checks(found))
+        # Directory and empty-file links warn; escaped bracket in
+        # link text still navigates; ignore on any spanned line.
+        def setup2(folder):
+            (folder / "references").mkdir()
+            (folder / "references" / "empty.txt").write_text("")
+        found = self.lint_extra(
+            "\n[d](references) [e](references/empty.txt)\n",
+            setup2)
+        self.assertIn("link-to-directory", checks(found))
+        self.assertIn("empty-referenced-file", checks(found))
+        found = self.lint_extra(
+            "\n[a \\] b](references/gone.md)\n")
+        self.assertIn("dead-link", checks(found))
+        found = self.lint_extra(
+            "\n[a](references/gone.md\n) triggerkiln:ignore\n")
+        self.assertEqual(found, [])
+
+    def test_pathological_lines_do_not_hang(self):
+        for extra in ("\n" + "`x` " * 30000 + "\n",
+                      "\n" + "<div " * 30000 + "\n"):
+            found = self.lint_extra(extra)
+            self.assertIn("line-too-long", checks(found))
+        many = "\n" + "\n".join(
+            f"[x{i}](references/gone{i}.md)" for i in range(2000))
+        found = self.lint_extra(many + "\n")
+        self.assertEqual(
+            sum(1 for f in found if f.check == "dead-link"), 2000)
+
+    def test_symlink_escapes_and_init_guards(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(
+                tmp, text=GOOD.format(name="my-skill")
+                + "\n[g](references/*.md)\n"
+                + "\n```bash\npython3 -m scripts.run\n```\n")
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (outside / "guide.md").write_text("# G\n")
+            (outside / "__main__.py").write_text("print(1)\n")
+            try:
+                (folder / "references").mkdir()
+                (folder / "references" / "g.md").symlink_to(
+                    outside / "guide.md")
+                (folder / "scripts").mkdir()
+                (folder / "scripts" / "run").symlink_to(outside)
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            self.assertIn("link-escapes-skill",
+                          checks(triggerkiln.lint_skill(folder)))
+            checked, findings = triggerkiln.smoke_test(folder)
+            self.assertIn("link-escapes-skill", checks(findings))
+        # init: newline name rejected, hardlinked SKILL.md not
+        # overwritten, normal --force overwrite still works.
+        result = self.run_cli("init", "abc\n")
+        self.assertEqual(result.returncode, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim.md"
+            victim.write_text("victim\n")
+            target = Path(tmp) / "my-skill"
+            target.mkdir()
+            try:
+                os.link(victim, target / "SKILL.md")
+            except OSError:
+                self.skipTest("hardlinks unavailable")
+            result = self.run_cli("init", "my-skill", "--dir", tmp,
+                                  "--force")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(victim.read_text(), "victim\n")
+            (target / "SKILL.md").unlink()
+            (target / "SKILL.md").write_text("old\n")
+            result = self.run_cli("init", "my-skill", "--dir", tmp,
+                                  "--force")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_smoke_recursion_and_non_utf8_json(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp)
+            scripts = folder / "scripts"
+            scripts.mkdir()
+            (scripts / "deep.py").write_text(
+                "x=1" + "+1" * 100000 + "\n")
+            checked, findings = triggerkiln.smoke_test(folder)
+            self.assertIn("script-does-not-compile",
+                          checks(findings))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp)
+            scripts = folder / "scripts"
+            scripts.mkdir()
+            fd = os.open(os.path.join(os.fsencode(scripts),
+                                      b"bad-\xff.py"),
+                         os.O_CREAT | os.O_WRONLY)
+            os.write(fd, b"def broken(:\n")
+            os.close(fd)
+            result = self.run_cli("test", str(folder),
+                                  "--format", "json")
+            payload = json.loads(result.stdout)
+            self.assertNotIn("\\udc", result.stdout)
+            self.assertEqual(payload["errors"], 1)
+
+    def test_good_skill_example_checks_totals(self):
+        script = (ROOT / "examples" / "good-skill" / "scripts"
+                  / "check.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_file = Path(tmp) / "data.csv"
+            csv_file.write_text(
+                "item,amount\napples,2\npears,3\ntotal,6\n")
+            bad = subprocess.run(
+                [sys.executable, str(script), str(csv_file)],
+                capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("sum to 5", bad.stdout)
+            csv_file.write_text(
+                "item,amount\napples,2\npears,3\ntotal,5\n")
+            good = subprocess.run(
+                [sys.executable, str(script), str(csv_file)],
+                capture_output=True, text=True)
+            self.assertEqual(good.returncode, 0, good.stdout)
+
+
+    def test_images_are_not_undefined_references(self):
+        def setup(folder):
+            (folder / "assets").mkdir()
+            (folder / "assets" / "diagram.png").write_bytes(b"x")
+            (folder / "assets" / "arch.png").write_bytes(b"x")
+            (folder / "assets" / "badge.svg").write_text("<svg/>")
+        extra = ("\n![diagram](assets/diagram.png)\n"
+                 "![architecture][arch]\n\n"
+                 "[arch]: assets/arch.png\n\n"
+                 "[![badge](assets/badge.svg)]"
+                 "(https://example.com)\n")
+        self.assertEqual(self.lint_extra(extra, setup), [])
+        self.assertIn("undefined-reference", checks(
+            self.lint_extra("\n![diagram]\n")))
+        found = self.lint_extra("\n![diagram](assets/gone.png)\n")
+        self.assertIn("dead-link", checks(found))
+        self.assertNotIn("undefined-reference", checks(found))
+
+    def test_allowed_tools_and_env_var_references(self):
+        text = ("---\nname: my-skill\ndescription: Do it. Use "
+                "when the user asks for the thing properly.\n"
+                "allowed-tools: Bash(python3 scripts/gone.py:*) "
+                "Read Grep\n---\n\n# T\n\n```bash\necho done\n"
+                "```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("missing-referenced-file", checks(
+                triggerkiln.lint_skill(make_skill(tmp, text=text))))
+        for body in (r"python3 $env:CLAUDE_SKILL_DIR\scripts\gone.py",
+                     r"python3 %CLAUDE_SKILL_DIR%\scripts\gone.py",
+                     r"python3 %SKILL_DIR%\scripts\gone.py"):
+            found = self.lint_extra(f"\n```powershell\n{body}\n```\n")
+            self.assertIn("missing-referenced-file", checks(found),
+                          body)
+        clean = self.lint_extra(
+            "\n```bash\npython3 $HOME/scripts/gone.py\n```\n")
+        self.assertEqual(clean, [])
+
+    def test_referenced_guide_and_script_internal_refs(self):
+        def setup(folder):
+            (folder / "references").mkdir()
+            (folder / "references" / "guide.md").write_text(
+                "# Guide\n\nTODO: finish\n\n"
+                "[deep](deep/missing.md)\n\n"
+                "`scripts/gone.py`\n")
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "run.py").write_text(
+                "open('references/missing.md')\n"
+                "from scripts import gone_helper\n")
+        found = self.lint_extra(
+            "\nSee [guide](references/guide.md).\n", setup)
+        self.assertIn("placeholder-left", checks(found))
+        self.assertIn("dead-link", checks(found))
+        self.assertIn("missing-referenced-file", checks(found))
+        # Unreferenced template guide is not scanned.
+        self.assertNotIn("placeholder-left", checks(
+            self.lint_extra("\nNo guide link here.\n", setup)))
+
+    def test_smoke_cross_checks_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(
+                tmp, text=GOOD.format(name="my-skill")
+                + "\n```bash\npython3 scripts/gone.py\n```\n")
+            checked, findings = triggerkiln.smoke_test(folder)
+            self.assertEqual(checked, 0)
+            self.assertIn("missing-referenced-file",
+                          checks(findings))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_skill(tmp)
+            self.assertEqual(triggerkiln.smoke_test(folder),
+                             (0, []))
+
+    def test_description_degeneration_and_reserved_names(self):
+        text = ("---\nname: con\ndescription: "
+                + "Use when " * 8
+                + "\n---\n\n# T\n\n```bash\necho done\n```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            found = checks(triggerkiln.lint_skill(
+                make_skill(tmp, "con", text)))
+            self.assertIn("description-repetitive", found)
+            self.assertIn("windows-reserved-name", found)
+
+    def test_init_yaml_typed_name_skeleton_lints_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_cli("init", "123", "--dir", tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            findings = triggerkiln.lint_skill(Path(tmp) / "123")
+            self.assertFalse(
+                [f for f in findings if f.severity == "error"],
+                findings)
 
     def test_dogfood_skill_copy_is_in_sync(self):
         bundled = (ROOT / "skills" / "trigger-kiln" / "scripts"
