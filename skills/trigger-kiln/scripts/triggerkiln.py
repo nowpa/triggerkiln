@@ -5009,7 +5009,11 @@ def _env_assignment_bad(name, value):
                 "CONDA_CHANNEL_ALIAS",
                 "CARGO_SOURCE_VENDORED_SOURCES_DIRECTORY",
                 "HOMEBREW_NO_VERIFY_ATTESTATIONS",
-                "APT_CONFIG"):
+                "APT_CONFIG", "UV_INDEX",
+                "UV_EXTRA_INDEX", "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN", "BUNDLE_MIRROR",
+                "COMPOSER_REPOSITORIES",
+                "CARGO_HTTP_PROXY", "CONDA_PROXY"):
         return bool(value)
     if name.endswith(("_OPTS", "_OPTIONS")):
         return bool(value)
@@ -5746,6 +5750,9 @@ def _registry_command_bad(tool, args):
         return True
     if tool == "pacman" and any(
             a.startswith("--config") for a in args):
+        return True
+    if any(a.lower().startswith(("ftp://", "file://"))
+           and "://" in a[5:] for a in args):
         return True
     if any(a in ("--nogpgcheck", "--no-gpg-checks",
                  "--allow-unsigned", "--skip-signature",
