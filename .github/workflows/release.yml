@@ -38,6 +38,8 @@ jobs:
           version="${TAG#v}"
           test "$(python3 triggerkiln.py --version)" = "triggerkiln ${version}"
           grep -q "blob/v${version}/skills/trigger-kiln/scripts/triggerkiln.py" skills/trigger-kiln/SKILL.md
+          grep -q "nowpa/triggerkiln@v${version}" README.md
+          grep -q "rev: v${version}" README.md
           grep -q "raw.githubusercontent.com/nowpa/triggerkiln/v${version}/skills/trigger-kiln/scripts/triggerkiln.py" skills/trigger-kiln/SKILL.md
           grep -q "^version: \"${version}\"" CITATION.cff
           grep -q "^date-released: " CITATION.cff

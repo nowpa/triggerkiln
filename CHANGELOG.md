@@ -2,6 +2,58 @@
 
 ## 0.2.6 — unreleased
 
+- Round 24 (A/B/C NO-GO residuals, paired tests):
+  scoped-wildcard grants are default-deny — only a
+  read-only allowlist (`git status:*`, `gh pr view:*`,
+  `jq:*`, `ls:*`, interpreter+script-path) stays clean;
+  unknown tools, runner-unknown subcommands, editors,
+  and whole-tool wildcards flag. Editor config/script
+  flags, functional env (HOME/PYTHONBREAKPOINT/
+  JAVA_HOME/GEM_HOME/GIT_TRACE/TMPDIR/DOCKER_CONFIG),
+  git config keys parsed as tokens (includeIf,
+  credential.*.helper, submodule.*.update, difftool/
+  mergetool/gpg/http.proxy, empty sslVerify), and
+  inline interpreters (julia/groovy/swift/guile/racket/
+  R/octave, node --print, clustered -Bc/-ne) flag on
+  grant and body surfaces from one classifier. Registry
+  values validate per ecosystem against one official
+  host table (official pip config/trusted-host multi-
+  value/system-CA paths stay clean; strict-ssl/CA/
+  conda/sslVerify/proxy/GONOSUMDB reconfiguration,
+  .cmd/.exe/quoted tools, and scope registries flag).
+  Write/bundled share the registry-config name set
+  (.condarc/nuget.config/.cargo/config/.gemrc/.pypirc/
+  pip.ini and extensions); bare Enter/ExitPlanMode flag;
+  nested `sub/.vscode/tasks.json` write stays clean.
+- Round 23 (A/B/C NO-GO residuals, paired tests): grant
+  checking is one generic normalization (tokenize, strip
+  quotes/path prefixes/.exe, peel wrappers with flag
+  arity, collect env assignments at any prefix position,
+  classify the real tool) instead of per-spelling regexes.
+  Write+exec covers skill-dir variables, deno/bun/poetry/
+  mise runners, `python3 --`, call operators, backslashes,
+  case, and hook commands; PowerShell space wildcards and
+  path-prefixed/quoted tools flag; runner subcommand
+  wildcards (cargo/go/deno/nix/mise/task), exact exec
+  flags (fd -X, find -ok, tar -I, curl -K, rsync -e,
+  scp -S, ssh -F, bat/man/delta --pager, fzf --preview),
+  and env injection (PATH/PAGER/EDITOR/LESSOPEN/
+  JAVA_TOOL_OPTIONS/OPENSSL_CONF/CURL_HOME/WGETRC/
+  PIP_INDEX_URL/RUSTC_WRAPPER/MAKEFLAGS/…) flag, while
+  `git status:*`, `gh pr view:*`, `jq:*`,
+  `Read(references/**)`, `rg --pre-glob`, and
+  `GIT_PAGER=cat`/`less -R` stay clean. Registry checks
+  require an exact official-host boundary
+  (`pypi.org.evil.com`, `pypi.org@evil.com` flag;
+  `HTTPS://PYPI.ORG`, trailing dot, uv `--index`/
+  `--default-index`/`--find-links` official stay clean)
+  and config persistence (`npm/pip/yarn config set`)
+  flags. Wiki basename-with-extension, table `\|`
+  alias, C++ attributes with arguments, and short
+  interwiki stay clean; placeholder topic forms
+  (`Detect {{placeholder}}`, `XXX-rated`), bash-test/
+  `foo$bar`/template-href named arguments, and
+  `argument-hint: [file]` stay clean.
 - Round 22 (A/B/C residuals): PowerShell/wrapper/runner
   `:*` grants and exact exec flags (rg --pre, fd -x,
   gh alias --shell, git grep pager) flag; write+exec
@@ -53,7 +105,7 @@
   is ANSI/bidi/surrogate-cleaned and Markdown-escaped.
   GitHub Action + pre-commit hook definitions and
   `pyproject.toml` (pre-commit/local install only; no
-  PyPI package) ship in-tree. Tests: 103.
+  PyPI package) ship in-tree (103 tests then).
 
 - Round 20 (A/B/C NO-GO residuals): bare/wildcard
   `PowerShell`/`CronCreate`/`Monitor`/`Skill(*)`/
@@ -292,7 +344,9 @@
   auto-exec, nested-skill, and size scans skip them),
   while `vendor/` still is. Competitor star counts
   re-checked 2026-12-26 (agnix 531★, alint 176★, lintlang 159★; re-checked live 2026-12-26, release-day re-check still required).
-- Tests: 103.
+- (103 tests then.)
+
+- Tests: 104.
 
 ## 0.2.5 — 2026-12-25
 

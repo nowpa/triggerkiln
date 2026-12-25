@@ -395,7 +395,15 @@ findings.
   `.claude/` settings/commands, mise/just/Taskfile, hooks
   dirs) warns as `auto-exec-config`. Over-broad
   `allowed-tools` grants (bare `Bash`/`Write`, `Read(**)`,
-  `mcp__*`, wildcard interpreter grants) warn.
+  `mcp__*`, wildcard interpreter grants) warn. Grants are
+  normalized before judging — wrappers (`nice --adjustment`,
+  `timeout --signal`, stacked `sudo nice …`), runners
+  (`cargo build:*`, `deno run:*`, `nix shell:*`), env
+  injection at any prefix position (`FOO=1 LD_PRELOAD=…`),
+  exact exec flags (`fd -X`, `curl -K`, `bat --pager`), and
+  write+exec pairs across skill-dir variables/hooks flag;
+  scoped forms (`git status:*`, `gh pr view:*`, `jq:*`,
+  `Read(references/**)`, `GIT_PAGER=cat`) stay clean.
 - Anchor checking is conservative: only heading slugs and explicit
   `id`/`name` anchors in Markdown targets are resolved
   (case-insensitively); text fragments (`#:~:text=…`), routes
@@ -471,7 +479,11 @@ than skills alone),
 1★. TriggerKiln has no autofix, LSP, or SARIF output today;
 its niche is trigger quality plus dead references, secret and
 dangerous-command shapes, and auto-exec config in one
-zero-dependency offline file. The vercel-labs/skills
+zero-dependency offline file. Scoped `Bash(tool args:*)`
+grants are default-deny: only read-only allowlisted
+tools/subcommands stay clean, and registry/CA/proxy
+reconfiguration is value-validated against official
+hosts (official config and system-CA paths stay clean). The vercel-labs/skills
 CLI's `check`/`sync` and any telemetry
 are registry/install-side concerns, not local skill linting.
 TriggerKiln's static checks compose with all of the above: run it
@@ -500,7 +512,8 @@ note above).
 ## Use it in CI
 
 GitHub Action (composite, no Marketplace listing yet — pin
-by tag or SHA):
+by tag or SHA; the v0.2.6 pins below resolve only once
+that tag is published, use v0.2.5 until then):
 
 ```yaml
 - uses: nowpa/triggerkiln@v0.2.6
@@ -524,7 +537,7 @@ pre-commit (`.pre-commit-config.yaml`):
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 103 tests
+python3 -m unittest discover -s tests   # 104 tests
 ```
 
 ## License

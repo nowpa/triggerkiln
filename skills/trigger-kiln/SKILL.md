@@ -24,4 +24,6 @@ skill may not trigger reliably. If `scripts/triggerkiln.py` is missing,
 the skill was copied incompletely — fetch that single file from
 [the repository copy](https://github.com/nowpa/triggerkiln/blob/v0.2.6/skills/trigger-kiln/scripts/triggerkiln.py)
 ([raw file](https://raw.githubusercontent.com/nowpa/triggerkiln/v0.2.6/skills/trigger-kiln/scripts/triggerkiln.py))
-instead of skipping the check.
+instead of skipping the check. (Those v0.2.6 links
+resolve only once that tag is published; use the
+v0.2.5 tag in the same URLs until then.)

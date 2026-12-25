@@ -40,9 +40,9 @@ runs:
       run: |
         set +e
         args=("$TK_ACTION_PATH/triggerkiln.py" lint "$TK_PATH" --format json)
-        if [ "$TK_STRICT" = "true" ]; then
-          args+=(--strict)
-        fi
+        case "$(printf '%s' "$TK_STRICT" | tr '[:upper:]' '[:lower:]')" in
+          true|1|yes) args+=(--strict) ;;
+        esac
         out="$("$TK_PYTHON" "${args[@]}")"
         code=$?
         set -e
