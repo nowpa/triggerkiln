@@ -4844,6 +4844,8 @@ def _registry_values_bad(values, hosts):
 def _env_assignment_bad(name, value):
     value = value.strip("\"'")
     _low = value.strip().lower()
+    if name not in _PROXY_ENV:
+        name = name.upper()
     if name.lower().startswith("npm_config_"):
         name = name.upper()
     if name.upper() != name and name.upper() in (
@@ -4852,11 +4854,12 @@ def _env_assignment_bad(name, value):
             "NODE_OPTIONS", "RUBYOPT", "PERL5OPT"):
         name = name.upper()
     if name == "GOSUMDB":
-        return _low not in ("sum.golang.org", "off") \
-            and bool(value)
+        return _low != "sum.golang.org" and bool(value)
     if name.startswith("GIT_TRACE2"):
         return bool(value)
     if name.startswith(("CARGO_", "ANSIBLE_", "HELM_")) \
+            and not (name.startswith("CARGO_REGISTRIES_")
+                     and name.endswith("_INDEX")) \
             and any(k in name for k in (
                 "RUNNER", "RUSTC", "CONFIG", "PLUGINS",
                 "PATH", "HOME", "VAULT", "LIBRARY",
@@ -4992,7 +4995,11 @@ def _env_assignment_bad(name, value):
                 "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
                 "UV_PYTHON_INSTALL_MIRROR",
                 "HOMEBREW_GIT_PATH", "HGEDITOR",
-                "HISTFILE", "MANPATH"):
+                "HISTFILE", "MANPATH", "COMSPEC",
+                "PATHEXT", "PSMODULEPATH",
+                "ELECTRON_RUN_AS_NODE", "GNUMAKEFLAGS",
+                "MAVEN_ARGS", "PIP_PROXY", "COREPACK_HOME",
+                "GOINSECURE", "TF_CLI_ARGS"):
         return bool(value)
     if name.endswith(("_OPTS", "_OPTIONS")):
         return bool(value)
@@ -5590,6 +5597,17 @@ def _registry_command_bad(tool, args):
             for a in args):
         return True
     if tool in ("dnf", "dnf5", "yum") and any(
+            a.startswith("--add-repo") for a in args):
+        _urls = [a for a in args if "://" in a]
+        if _urls and not all(
+                _url_host_ok(u, {
+                    "download.fedoraproject.org",
+                    "mirrors.fedoraproject.org",
+                    "dl.fedoraproject.org",
+                    "download.docker.com"})
+                for u in _urls):
+            return True
+    if tool in ("dnf", "dnf5", "yum") and any(
             a.startswith("--repofrompath") for a in args):
         _rv = [a.split("=", 1)[1] for a in args
                if a.startswith("--repofrompath=")]
@@ -5686,18 +5704,22 @@ def _registry_command_bad(tool, args):
     if tool in ("apt", "apt-get") and any(
             "sourcelist" in a.lower()
             or "verify-peer=false" in a.lower()
+            or "allowunauthenticated" in a.lower()
             or "allow-unauthenticated" in a.lower()
+            or a in ("-c", "--config-file")
             for a in args):
         return True
     if tool == "guix" and any(
             "substitute-urls" in a or "://" in a
             and not _url_host_ok(
                 a, {"ci.guix.gnu.org",
-                    "bordeaux.guix.gnu.org"})
+                    "bordeaux.guix.gnu.org",
+                    "git.savannah.gnu.org"})
             for a in args):
         return True
     if tool == "nix" and any(
-            "substituters" in a for a in args):
+            "substituters" in a or "binary-caches" in a
+            for a in args):
         _urls = [a for a in args if "://" in a]
         if _urls and not all(
                 _url_host_ok(u, {"cache.nixos.org"})
@@ -5705,13 +5727,21 @@ def _registry_command_bad(tool, args):
             return True
     if tool == "snap" and any(
             a in ("--dangerous", "--proxy") or
-            a.startswith("--proxy=") for a in args):
+            a.startswith(("--proxy=", "proxy.http",
+                          "proxy.https"))
+            for a in args):
         return True
     if tool == "scoop" and "config" in low and any(
             "proxy" in a.lower() for a in args):
         return True
     if tool == "pacman" and any(
             a.startswith("--config") for a in args):
+        return True
+    if any(a in ("--nogpgcheck", "--no-gpg-checks",
+                 "--allow-unsigned", "--skip-signature",
+                 "--ignore-signature")
+           or a.startswith("--gpgcheck=0")
+           for a in args):
         return True
     if tool in ("curl", "wget"):
         if any(a in ("-k", "--insecure",
@@ -5780,6 +5810,16 @@ def _grant_whats(raw):
             continue
         if "pipx run" in prefix:
             add("a package-runner grant (pipx run) "
+                "downloads and runs arbitrary packages")
+            continue
+        if tool in ("npm", "pnpm", "yarn") and any(
+                a in ("exec", "dlx") for a in args):
+            add("a package-runner grant (npx/bunx/uvx) "
+                "downloads and runs arbitrary packages")
+            continue
+        if tool == "deno" and any(
+                a.startswith("npm:") for a in args):
+            add("a package-runner grant (npx/bunx/uvx) "
                 "downloads and runs arbitrary packages")
             continue
         if (tool, args[:1]) in (
@@ -5977,7 +6017,9 @@ def _grant_whats(raw):
                         "config " + _key + ") runs "
                         "arbitrary commands")
             if re.search(
-                    r"--receive-pack|--tree-filter|"
+                    r"--(?:receive-pack|receive-p|upload-pack|"
+                    r"upload-p|upl|open-files|templ|exec-p|"
+                    r"config-e|textc)|--tree-filter|"
                     r"\bbisect\s+run\b|ext::|"
                     r"--template(?:=|\s)|"
                     r"clone\b[^;\n]*--config(?:=|\s)",
@@ -6128,6 +6170,20 @@ def _grant_whats(raw):
                 or a == "-c" for a in args):
             add("an inline-code interpreter grant runs "
                 "arbitrary code")
+        if tool in ("perl", "bun", "lua", "dash", "ksh",
+                    "nu") and any(a in ("-d", "repl", "-i",
+                                        "--interactive")
+                                  for a in args):
+            add("a module-run grant (interactive/stdin "
+                "interpreter) runs arbitrary code")
+        if tool == "node" and any(
+                a.startswith("--inspect") for a in args):
+            add("an inline-code interpreter grant runs "
+                "arbitrary code")
+        if tool in ("pwsh", "powershell") and any(
+                a.lower() == "-noexit" for a in args):
+            add("a module-run grant (interactive/stdin "
+                "interpreter) runs arbitrary code")
         if tool == "deno" and args[:1] in (["eval"],
                                            ["repl"]):
             add("an inline-code interpreter grant runs "
