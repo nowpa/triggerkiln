@@ -10514,6 +10514,29 @@ def _effective_len(desc):
         or "\U00020000" <= ch <= "\U0002fa1f")
 
 
+def _too_deep_to_parse(data):
+    """True for pathological source (x=1+1+1+... x100k).
+
+    Such source raises RecursionError on some Python
+    versions, compiles on others, and can crash the
+    parser outright on Windows 3.9, so every parse/compile
+    site grades it with this cheap scan first: longest
+    line over 20,000 or bracket depth over 500.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8", errors="replace")
+    depth = max_depth = 0
+    for byte in data:
+        if byte in b"([{":
+            depth += 1
+            max_depth = max(max_depth, depth)
+        elif byte in b")]}":
+            depth = max(0, depth - 1)
+    return max_depth > 500 or max(
+        (len(line) for line in data.splitlines()),
+        default=0) > 20_000
+
+
 def lint_skill(skill_dir):
     """Return a list of Finding for the skill folder at skill_dir."""
     # Filesystem caches are per-run: a symlink retargeted or a
@@ -14535,8 +14558,11 @@ def lint_skill(skill_dir):
                 or script.stat().st_size > 1_000_000:
             continue
         try:
-            tree = ast.parse(script.read_text(
-                encoding="utf-8", errors="replace"))
+            _src_text = script.read_text(
+                encoding="utf-8", errors="replace")
+            if _too_deep_to_parse(_src_text):
+                continue
+            tree = ast.parse(_src_text)
         except (OSError, SyntaxError, RecursionError,
                 MemoryError, ValueError):
             continue
@@ -15356,21 +15382,7 @@ def smoke_test(skill_dir):
             # bytes input honours the source encoding cookie.
             with open(script, "rb") as fh:
                 _src = fh.read(2_000_001)
-            # Pathological nesting (x=1+1+1+... x100k) raises
-            # RecursionError on some Python versions, compiles
-            # on others, and crashes ast.parse on Windows 3.9;
-            # grade it the same everywhere with a cheap byte
-            # scan (longest line / bracket depth) first.
-            _depth = _max_depth = 0
-            for _byte in _src:
-                if _byte in b"([{":
-                    _depth += 1
-                    _max_depth = max(_max_depth, _depth)
-                elif _byte in b")]}":
-                    _depth = max(0, _depth - 1)
-            if _max_depth > 500 or max(
-                    (len(_line) for _line in
-                     _src.splitlines()), default=0) > 20_000:
+            if _too_deep_to_parse(_src):
                 raise RecursionError(
                     "source nested too deep to compile-check "
                     "safely on every Python version")
