@@ -19,16 +19,18 @@ jobs:
         python-version: ["3.9", "3.12"]
         perf-budget: [10]
         include:
-          # Intel macOS runners are slower (dogfood lint
-          # measured 13.4s there on 3.12 and 26.3s on 3.9
-          # vs <10s elsewhere), so their budgets are 20s
-          # and 35s; the other jobs keep 10s.
+          # Intel macOS runners are slower and variable
+          # (dogfood lint measured 13.4-23.8s there on
+          # 3.12 and 26.3s on 3.9 vs <10s elsewhere), so
+          # their budgets are 30s and 45s — a regression
+          # guard with headroom over the worst measured
+          # run, not a benchmark; other jobs keep 10s.
           - os: macos-26-intel
             python-version: "3.12"
-            perf-budget: 20
+            perf-budget: 30
           - os: macos-26-intel
             python-version: "3.9"
-            perf-budget: 35
+            perf-budget: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

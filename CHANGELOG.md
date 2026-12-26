@@ -10,8 +10,9 @@
   checks, known limits, and CI like the English one.
 - CI now tests Python 3.9 and 3.12 on Ubuntu, Windows, and
   macOS (six jobs, all required by branch protection; the
-  macOS dogfood perf budget is per-version — 20s on 3.12,
-  35s on 3.9, measured 13.4s and 26.3s).
+  macOS dogfood perf budget is per-version — 30s on 3.12,
+  45s on 3.9, worst measured 23.8s and 26.3s on the shared
+  Intel runners).
 - CodeQL triage: the Homebrew API/bottle domain check now
   validates the exact URL host instead of a substring, and
   dangerous-command / download-exec scanning caps any single
