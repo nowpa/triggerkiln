@@ -2,6 +2,9 @@
 
 ## 0.2.6 — unreleased
 
+- Added an original `docs/social-preview.png` (1280x640) for the
+  repository social preview.
+
 - Grant and command checking now share one generic
   classifier on both surfaces (allowed-tools, hooks,
   body fences, guides, bundled scripts): wrappers and
