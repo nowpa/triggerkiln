@@ -5606,7 +5606,9 @@ def _env_assignment_bad(name, value):
             r"https://github\.com/Homebrew/", value)
     if name in ("HOMEBREW_API_DOMAIN",
                 "HOMEBREW_BOTTLE_DOMAIN"):
-        if "github.com" in value:
+        if _url_host_ok(
+                value if "://" in value
+                else "https://" + value, {"github.com"}):
             return not re.match(
                 r"https://github\.com/Homebrew/", value)
         return not _url_host_ok(
@@ -8123,6 +8125,14 @@ def _persistence_hit(text):
 def _dangerous_hit(text):
     if not text:
         return False
+    # Pathological-line guard (same 20k cap as body/guide
+    # lines): the nested-quantifier command regexes go
+    # quadratic on a megabyte single line in a bundled
+    # script, hanging CI instead of linting. Scan the
+    # first 20k chars; a command shape starting later in
+    # one line is the documented line-too-long tradeoff.
+    if len(text) > 20000:
+        text = text[:20000]
     # A comment mentioning the shape is not a command:
     # `# never curl … | sh` in a script/fence stays clean.
     stripped = text.strip()
@@ -8254,6 +8264,8 @@ def _download_exec_hit(line, state, bare_ok=True):
     downloaded from the same place proves nothing."""
     if not line or line.strip().startswith(("#", "//")):
         return False
+    if len(line) > 20000:  # pathological-line guard, as above
+        line = line[:20000]
     _whole = line.strip()
     if len(_whole) > 1 and _whole[0] == _whole[-1] \
             and _whole[0] in "\"'":

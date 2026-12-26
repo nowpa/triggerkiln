@@ -3,7 +3,28 @@
 ## 0.2.6 — unreleased
 
 - Added an original `docs/social-preview.png` (1280x640) for the
-  repository social preview.
+  repository social preview, plus an original terminal demo
+  (`docs/demo.gif` / `docs/demo.png`, real broken/good example
+  output) embedded with alt text in both READMEs; the
+  Traditional Chinese README now covers usage, exit codes,
+  checks, known limits, and CI like the English one.
+- CI now tests Python 3.9 and 3.12 on Ubuntu, Windows, and
+  macOS (six jobs, all required by branch protection).
+- CodeQL triage: the Homebrew API/bottle domain check now
+  validates the exact URL host instead of a substring, and
+  dangerous-command / download-exec scanning caps any single
+  line at 20,000 chars (the body/guide `line-too-long` guard
+  extended to bundled scripts), so a megabyte single line
+  cannot hang the linter. Remaining ReDoS alerts are bounded
+  by the existing line-length and bracket-count guards on a
+  local, offline CLI; clear-text logging/storage alerts are
+  false positives (findings are secret-redacted before any
+  output; the test fixture writes synthetic shapes to a temp
+  dir) — each dismissed with that reason recorded.
+- Marketplace readiness validated (unique name, 121-char
+  description, Feather icon/color branding, composite step
+  simulated locally); listing itself happens with a release
+  through the Marketplace UI, not before.
 
 - Grant and command checking now share one generic
   classifier on both surfaces (allowed-tools, hooks,

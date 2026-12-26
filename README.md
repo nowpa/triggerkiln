@@ -12,7 +12,7 @@ invalid names, trigger descriptions too vague to fire, dead links,
 referenced scripts that were never copied, leftover TODOs, secret shapes, dangerous download-and-execute commands, and bundled auto-execution config.
 
 Zero dependencies — Python 3.9+ standard library only (CI tests
-3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS; all five
+3.9 and 3.12 on Ubuntu, Windows, and macOS; all six
 jobs are required branch-protection checks). No network,
 no telemetry, your files never leave your machine.
 
@@ -42,6 +42,11 @@ flowchart LR
 | Compare triggers across skills | not shipped — `--check-overlap` is roadmap, see below |
 
 ## See it in 10 seconds
+
+![Terminal demo: linting examples/broken-skill reports 3 errors and 4 warnings (invalid-name, description-too-short, no-trigger-phrasing, no-example, placeholder-left, dead-link, missing-referenced-file) and exits 1; linting examples/good-skill reports clean and exits 0.](docs/demo.gif)
+
+Static version: [docs/demo.png](docs/demo.png) (same terminal
+output, for readers who prefer no animation).
 
 ```bash
 # A clone tracks the development branch; for a pinned version
@@ -357,7 +362,9 @@ findings.
   `script-not-executable`/`script-shebang` are POSIX-only checks.
 - A single body line over 20,000 chars is skipped for link and
   reference checks with a `line-too-long` warning instead of
-  hanging the linter; lines with over 200 `[` skip the
+  hanging the linter, and dangerous-command scanning of any
+  single line (body, guide, or bundled script) is capped at
+  its first 20,000 chars for the same reason; lines with over 200 `[` skip the
   reference-link scan. Referenced-guide scanning goes two levels
   deep (first 50 guides); script string-reference scanning skips comments,
   docstrings, and write-mode opens, and does not resolve
@@ -560,8 +567,10 @@ changes: [CHANGELOG.md](CHANGELOG.md);
 [security.txt](.well-known/security.txt) (repo copy; the
 reporting channel is SECURITY.md). Label definitions live in
 `.github/labels.yml` (sync to the remote is a maintainer step);
-An OpenSSF Scorecard workflow is prepared at
+An OpenSSF Scorecard workflow runs at
 `.github/workflows/scorecard.yml` (pushes to `main`, weekly,
-branch-protection-rule changes); it has not run yet — the
-`ossf/scorecard-action` allowlist decision is pending — so
-no score is claimed until its first published run.
+branch-protection-rule changes) and publishes its SARIF to
+code scanning; its findings are triaged like CodeQL's
+(solo-maintainer items such as required approvers and
+code-review counts are documented non-applicable, not
+silently ignored).

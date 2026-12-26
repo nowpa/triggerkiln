@@ -11,8 +11,10 @@ security bug, not just a bug.
 ## Reporting a vulnerability
 
 Please report privately through GitHub's private vulnerability
-reporting: the **Security** tab of this repository, then
-**Report a vulnerability**. Do not open a public issue with the
+reporting: [report a vulnerability](https://github.com/nowpa/triggerkiln/security/advisories/new)
+(the **Security** tab of this repository, then
+**Report a vulnerability**; past advisories, if any, are listed
+at <https://github.com/nowpa/triggerkiln/security/advisories>). Do not open a public issue with the
 details. If that option is unavailable, open a public issue that
 only asks for a private channel, without any details of the flaw.
 
