@@ -9,7 +9,9 @@
   Traditional Chinese README now covers usage, exit codes,
   checks, known limits, and CI like the English one.
 - CI now tests Python 3.9 and 3.12 on Ubuntu, Windows, and
-  macOS (six jobs, all required by branch protection).
+  macOS (six jobs, all required by branch protection; the
+  macOS dogfood perf budget is per-version — 20s on 3.12,
+  35s on 3.9, measured 13.4s and 26.3s).
 - CodeQL triage: the Homebrew API/bottle domain check now
   validates the exact URL host instead of a substring, and
   dangerous-command / download-exec scanning caps any single
