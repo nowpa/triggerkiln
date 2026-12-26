@@ -15357,20 +15357,24 @@ def smoke_test(skill_dir):
             with open(script, "rb") as fh:
                 _src = fh.read(2_000_001)
             # Pathological nesting (x=1+1+1+... x100k) raises
-            # RecursionError on some Python versions and
-            # compiles on others; grade it the same everywhere
-            # with an iterative AST-depth cap.
-            _tree = ast.parse(_src, str(script))
-            _stack = [(_tree, 0)]
-            while _stack:
-                _node, _depth = _stack.pop()
-                if _depth > 500:
-                    raise RecursionError(
-                        "source nested over 500 levels deep")
-                _stack.extend(
-                    (_child, _depth + 1)
-                    for _child in ast.iter_child_nodes(_node))
-            compile(_tree, str(script), "exec")
+            # RecursionError on some Python versions, compiles
+            # on others, and crashes ast.parse on Windows 3.9;
+            # grade it the same everywhere with a cheap byte
+            # scan (longest line / bracket depth) first.
+            _depth = _max_depth = 0
+            for _byte in _src:
+                if _byte in b"([{":
+                    _depth += 1
+                    _max_depth = max(_max_depth, _depth)
+                elif _byte in b")]}":
+                    _depth = max(0, _depth - 1)
+            if _max_depth > 500 or max(
+                    (len(_line) for _line in
+                     _src.splitlines()), default=0) > 20_000:
+                raise RecursionError(
+                    "source nested too deep to compile-check "
+                    "safely on every Python version")
+            compile(_src, str(script), "exec")
             checked += 1
         except SyntaxError as exc:
             findings.append(Finding(
