@@ -12,8 +12,8 @@ invalid names, trigger descriptions too vague to fire, dead links,
 referenced scripts that were never copied, leftover TODOs, secret shapes, dangerous download-and-execute commands, and bundled auto-execution config.
 
 Zero dependencies — Python 3.9+ standard library only (CI tests
-3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS — the macOS
-job runs in CI but is not yet a required branch-protection check). No network,
+3.9 and 3.12 on Ubuntu/Windows, 3.12 on macOS; all five
+jobs are required branch-protection checks). No network,
 no telemetry, your files never leave your machine.
 
 For `SKILL.md` agent-skill folders — the format used by
@@ -404,6 +404,14 @@ findings.
   write+exec pairs across skill-dir variables/hooks flag;
   scoped forms (`git status:*`, `gh pr view:*`, `jq:*`,
   `Read(references/**)`, `GIT_PAGER=cat`) stay clean.
+  Policy, stated plainly: an exact transparent command
+  is judged by what it does, not by its spelling —
+  root/home recursive deletes and download-and-execute
+  flag, an ordinary exact `rm build/output.tmp` or
+  `chmod +x scripts/run.py` does not. `git branch:*`
+  flags as a scoped grant because appended flags can
+  delete branches (`-D`); an exact `git branch --list`
+  stays clean.
 - Anchor checking is conservative: only heading slugs and explicit
   `id`/`name` anchors in Markdown targets are resolved
   (case-insensitively); text fragments (`#:~:text=…`), routes
@@ -537,7 +545,7 @@ pre-commit (`.pre-commit-config.yaml`):
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 104 tests
+python3 -m unittest discover -s tests   # 105 tests
 ```
 
 ## License

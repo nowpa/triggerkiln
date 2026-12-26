@@ -2,351 +2,56 @@
 
 ## 0.2.6 — unreleased
 
-- Round 24 (A/B/C NO-GO residuals, paired tests):
-  scoped-wildcard grants are default-deny — only a
-  read-only allowlist (`git status:*`, `gh pr view:*`,
-  `jq:*`, `ls:*`, interpreter+script-path) stays clean;
-  unknown tools, runner-unknown subcommands, editors,
-  and whole-tool wildcards flag. Editor config/script
-  flags, functional env (HOME/PYTHONBREAKPOINT/
-  JAVA_HOME/GEM_HOME/GIT_TRACE/TMPDIR/DOCKER_CONFIG),
-  git config keys parsed as tokens (includeIf,
-  credential.*.helper, submodule.*.update, difftool/
-  mergetool/gpg/http.proxy, empty sslVerify), and
-  inline interpreters (julia/groovy/swift/guile/racket/
-  R/octave, node --print, clustered -Bc/-ne) flag on
-  grant and body surfaces from one classifier. Registry
-  values validate per ecosystem against one official
-  host table (official pip config/trusted-host multi-
-  value/system-CA paths stay clean; strict-ssl/CA/
-  conda/sslVerify/proxy/GONOSUMDB reconfiguration,
-  .cmd/.exe/quoted tools, and scope registries flag).
-  Write/bundled share the registry-config name set
-  (.condarc/nuget.config/.cargo/config/.gemrc/.pypirc/
-  pip.ini and extensions); bare Enter/ExitPlanMode flag;
-  nested `sub/.vscode/tasks.json` write stays clean.
-- Round 23 (A/B/C NO-GO residuals, paired tests): grant
-  checking is one generic normalization (tokenize, strip
-  quotes/path prefixes/.exe, peel wrappers with flag
-  arity, collect env assignments at any prefix position,
-  classify the real tool) instead of per-spelling regexes.
-  Write+exec covers skill-dir variables, deno/bun/poetry/
-  mise runners, `python3 --`, call operators, backslashes,
-  case, and hook commands; PowerShell space wildcards and
-  path-prefixed/quoted tools flag; runner subcommand
-  wildcards (cargo/go/deno/nix/mise/task), exact exec
-  flags (fd -X, find -ok, tar -I, curl -K, rsync -e,
-  scp -S, ssh -F, bat/man/delta --pager, fzf --preview),
-  and env injection (PATH/PAGER/EDITOR/LESSOPEN/
-  JAVA_TOOL_OPTIONS/OPENSSL_CONF/CURL_HOME/WGETRC/
-  PIP_INDEX_URL/RUSTC_WRAPPER/MAKEFLAGS/…) flag, while
-  `git status:*`, `gh pr view:*`, `jq:*`,
-  `Read(references/**)`, `rg --pre-glob`, and
-  `GIT_PAGER=cat`/`less -R` stay clean. Registry checks
-  require an exact official-host boundary
-  (`pypi.org.evil.com`, `pypi.org@evil.com` flag;
-  `HTTPS://PYPI.ORG`, trailing dot, uv `--index`/
-  `--default-index`/`--find-links` official stay clean)
-  and config persistence (`npm/pip/yarn config set`)
-  flags. Wiki basename-with-extension, table `\|`
-  alias, C++ attributes with arguments, and short
-  interwiki stay clean; placeholder topic forms
-  (`Detect {{placeholder}}`, `XXX-rated`), bash-test/
-  `foo$bar`/template-href named arguments, and
-  `argument-hint: [file]` stay clean.
-- Round 22 (A/B/C residuals): PowerShell/wrapper/runner
-  `:*` grants and exact exec flags (rg --pre, fd -x,
-  gh alias --shell, git grep pager) flag; write+exec
-  covers env/timeout/uv-run wrappers and skill-dir
-  write paths; MCP legal grants
-  (`mcp__github__search`) stay clean; wiki namespaces/
-  interwiki/C++ attributes/bash tests/escaped links/
-  Obsidian basenames and keyboard notation
-  (`[Ctrl][C]`) stay clean; registry backtick paths
-  match link/fence forms; official pip/yarn registries
-  stay clean, plain-http registry and non-official
-  bun/gem/dotnet registries flag; lorem topic verbs
-  (Check/Scan/Find/Remove) stay clean.
+- Grant and command checking now share one generic
+  classifier on both surfaces (allowed-tools, hooks,
+  body fences, guides, bundled scripts): wrappers and
+  runners are peeled with flag arity (attached,
+  combined, boolean, and positional forms), container
+  exec/run is graded (a read-only, no-network,
+  auto-removed run stays clean; privileged, host-mount,
+  and exec forms flag), and exact destructive,
+  download-and-execute, inline-code, package-runner,
+  and secret-injecting forms flag without a wildcard.
+  Scoped read-only grants (`git status:*`,
+  `gh pr view:*`, `jq:*`, `Read(references/**)`,
+  `GIT_PAGER=cat`) stay clean; unknown scoped
+  wildcards are default-deny.
+- Registry, CA, proxy, and endpoint reconfiguration is
+  validated per ecosystem against official hosts on
+  every surface: env assignments (including flag,
+  fish/csh/nu, and scoped forms), config-file flags,
+  `config set` with flags before the key, direct
+  VCS/URL installs, bare conda channels, and the
+  contents of bundled manifests and lockfiles
+  (requirements, uv.toml, go.mod, environment.yml,
+  package/Cargo/Gem/composer/poetry/uv lockfiles,
+  nuget/cargo config). Official values, named official
+  indexes, trusted-host with a port, system CA paths,
+  vendored cargo sources, and security-hardening
+  values stay clean.
+- Write grants, bundled auto-exec config, and shell
+  writes share one manifest/persistence name set
+  (including glob and brace forms, agent instruction
+  files, lockfiles, and relative persistence paths);
+  `.env.example` templates and nested
+  `sub/.vscode/tasks.json` stay clean. Write+exec
+  pairing covers wrappers, Rscript/julia, stdin
+  execution, dd/sed writes, and local artifact
+  installs.
+- Referenced guides are discovered through bare and
+  nested wiki links and globs, in addition to Markdown
+  and HTML links, and scanned for dead references and
+  dangerous commands.
+- GitHub Action and pre-commit hook definitions ship
+  in-tree (pre-commit/local install only; no PyPI
+  package). Release guards verify the tagged SHA's
+  CI/CodeQL success, zero open code-scanning alerts,
+  CHANGELOG/CITATION dates, the exact zip allowlist,
+  and refuse to clobber an existing release.
+- Competitor star counts checked 2026-12-26 and
+  re-checked on release day.
 
-- Rounds 20–21 (A/B/C NO-GO residuals, paired tests):
-  every `Tool(:*)`/`Tool(**)`/`Tool(?:*)` grant flags
-  (scoped forms like `PowerShell(Get-ChildItem:*)`,
-  `Skill(review:*)`, `WebFetch(domain:example.com:8080)`,
-  `CronCreate(0 9 * * *)` stay clean); bare read-only
-  tools (Read/Grep/Glob/WebSearch) stay clean while bare
-  state-changing tools warn; write grants to auto-exec
-  config (.mcp.json/.envrc/devcontainer/.codex),
-  `tar:*`/`curl:*`/`git log:*` flag-appending grants,
-  Windows-env credential paths, and `**/.env`-style
-  grants flag. License file paths (`docs/LICENSE.txt`,
-  `licenses/MIT.txt`, `(LICENSE)`, `LICENSE,`) must
-  resolve inside the skill; `see LICENSE.` and
-  `LicenseRef-*` stay clean. Shebang `env -i/-u/--chdir/
-  -Spython3`, `pythonw`, and `uv run --script` forms are
-  recognised. Named arguments are prose-only: fenced/
-  inline code, math, shell-assigned, defaulted, and
-  JSON-Schema/Mongo `$` keys stay clean, undeclared
-  prose `$target` warns, `$1` is the first declared
-  argument. Hook prompt/statusMessage text no longer
-  reads as structure; wrong-case/typo/match-all matchers
-  and empty hook values warn; plain `curl … | sh` in a
-  hook command still flags. Write+exec cross-grants
-  cover globs, NotebookEdit, `uv run`/`env`, `.ts`,
-  quoted/`//` paths, and hook commands. Real fence
-  languages (typescript/javascript/rescript/…) are not
-  shell typos (`bashh` still warns); adjacent bracket
-  notation (`[A♠][K♠]`, `[STR][DEX]`) and indexing
-  (`df[["name"]]`, `[[nodiscard]]`, `[[ -f ]]`) stay
-  clean while `[guide][g]`/`[[missing]]` still error.
-  Variable expansion is budgeted (no exponential blowup,
-  no `re.sub` back-reference crash), globstar repeats
-  collapse, referenced-file checks are memoised, walks
-  are entry-budgeted, and report label/detail/file text
-  is ANSI/bidi/surrogate-cleaned and Markdown-escaped.
-  GitHub Action + pre-commit hook definitions and
-  `pyproject.toml` (pre-commit/local install only; no
-  PyPI package) ship in-tree (103 tests then).
-
-- Round 20 (A/B/C NO-GO residuals): bare/wildcard
-  `PowerShell`/`CronCreate`/`Monitor`/`Skill(*)`/
-  `Agent(*)`/`WebFetch(domain:*)` and `mcp__*__*` grants
-  flag, while `WebFetch(domain:example.com:8080)` stays
-  clean (host:port is not a scheme); named body arguments
-  (`$target`) need an `arguments:` declaration;
-  backticked `license:` is an error; hook event/type/enum
-  case and non-positive/non-numeric hook `timeout:` warn;
-  escaped-quote frontmatter keys parse; direct execution
-  from `allowed-tools`/`hooks` gets the same +x/shebang
-  checks as body fences, with a full shebang language
-  matrix and unknown `env` interpreters flagged; nested
-  `usercustomize.py`/`package.json` are auto-exec config;
-  extensionless Python-shebang files are compile-checked
-  by `test`; wildcard script-path, write+exec cross,
-  directory-wide, `PYTHONPATH`/`NODE_PATH`/classpath,
-  PHP `auto_prepend_file`, and `uv --with`/`--project`
-  grants flag. False-positive fixes: inline math is
-  masked and ChordPro `[Am][G]` / concentration
-  `[Na+][Cl-]` / PGN tag pairs are not undefined
-  references; legitimate RTL marks (LRM/RLM/ALM) stay
-  clean while bidi overrides still warn; Stripe
-  test-mode keys, decorative empty-alt images, lone
-  backticked identifiers, bibliography citations, and
-  removed-flag history (`--check-overlap` was removed)
-  stay clean. Report output strips ANSI/control/bidi
-  injection and escapes Markdown table/HTML breakers.
-  CI gains a bundled-copy byte-compare and a 10s
-  dogfood performance budget. Competitor stars
-  re-checked live 2026-12-26 (agnix 531★, alint 176★ —
-  README/CHANGELOG/QUEUE unified).
-
-- Rounds 17–19 (A/B/C paired audits): single-quote
-  concatenation substitution, placeholder/secret shapes
-  (Discord/Twilio/Doppler/Vault/…; AWS documentation example
-  and env-without-fallback stay clean, env fallback secrets
-  flag), SSRF bare `//host`/percent-encoded/IPv6 hosts,
-  checksum semantics (cross-line verification only gates
-  execution under `set -e`/`&&`; defined `EXPECTED` hash
-  verifies, undefined or same-origin checksum does not),
-  persistence writes (`$HOME/.bashrc`, `authorized_keys`,
-  cron/systemd/agent config), clone `--upload-pack`,
-  directory-copy taint, cross-file download state (shell,
-  guide fence, and Python `urlretrieve`), wrapper/absolute
-  allowed-tools grants, guide soft-context downgrade,
-  block-prompt/headers hook parsing, UTF-16 secret scan,
-  and release guards (CI/CodeQL-green + designated-date
-  check, no `--clobber`, exact zip allowlist, CI init
-  skeleton asserts exactly 6 warnings). Round 19:
-  SSRF bare-host/IPv6-with-port/wildcard-nip.io hosts,
-  negated checksum pipelines never verify (the
-  `if ! …; then exit 1; fi` gate stays clean), clone
-  attached `-c`/`-u` and `ext::` transports, wrapper
-  long flags (attached and separated) in grants,
-  download-exec and pipes, `LD_PRELOAD` from
-  home/tmp and preload grants, credential-file
-  persistence writes, and release guards
-  (`actions: read` + `security-events: read`,
-  push-on-main CI/CodeQL only, zero open
-  code-scanning alerts, zip allowlist ignores
-  directory entries).
-
-- Round 16 (A/B/C paired audit): magick montage/compare/
-  mogrify outputs and two-value options, clone flag values,
-  curl/wget combined/attached output flags, heredoc content
-  in body/guide/whole-tree scans, indented and `<pre>`
-  download-then-execute in document order, pipe-to-shell
-  variants (busybox/xargs/`|&`/php/pwsh/process substitution),
-  checksum-verification scoping, taint through copy/base64/
-  variable destinations, secret placeholders vs namespace/
-  CDATA/YAML-tag variants, over-broad `allowed-tools`
-  grants, guide HTML discovery, and bundled-script scope.
-
-- Command fences: heredoc bodies are content, not commands;
-  existence guards scope to their `&&` chain / `if…fi` block
-  (`;` and `||` after a guard run unconditionally, cross-line
-  guards work); download/clone/venv/`--output` destinations are
-  creations; `cd` bare-file checks cover pwsh/jq/grep/deno/bun/
-  cmd forms and more shell fence languages (dash/ksh/csh/nu/…);
-  skill-dir variables resolve in Unix, PowerShell
-  (`$env:CLAUDE_SKILL_DIR\…`), and cmd (`%CLAUDE_SKILL_DIR%\…`)
-  forms; literal `DIR=scripts` assignments and path-splitting
-  continuations resolve; indented command blocks are checked;
-  directly-run scripts need +x and a usable shebang.
-- References: `allowed-tools`/`hooks` script references, `@path`
-  mentions, footnote definitions, CSS `url()`, meta refresh,
-  `<base href>`, two levels into referenced guides (links resolve
-  relative to the guide), and bundled scripts' own string
-  references / `scripts.*` imports are checked. Directory,
-  empty, FIFO, oversized, unreadable, non-UTF-8, and invalid-JSON
-  link targets warn or error instead of passing on existence.
-  Symlink escapes are caught through globs, module packages, and
-  `SKILL.md` itself. Anchor slugs handle emphasis, reference
-  links, multi-line setext headings, and GitHub duplicate
-  suffixes; comment/`data-id` phantom anchors no longer count.
-  Inline/reference/badge images no longer false-positive as
-  undefined references.
-- Frontmatter: typed values in string/bool fields, block-sequence
-  and timestamp descriptions, `!!int` tags, undefined aliases,
-  tab separation, indented duplicate keys, invalid nested
-  `metadata:`, plain-scalar continuations with `: `, and YAML
-  `\x` escapes (valid, previously rejected) are handled.
-  Trigger phrasing covers imperative forms (Nutze/Gebruik/
-  Utilisez…) and simplified Chinese; repetitive descriptions
-  warn; emoji/zero-width padding does not count toward length.
-- Placeholders: line-leading `TODO write …`, `TBD.`, lorem
-  ipsum, `[insert … here]`, `{{placeholder}}`, `**TODO**`,
-  `[TODO]`, HTML-comment and shell-fence TODOs, "Coming soon.",
-  `Replace me`, 待補/待填, and `YOUR_TOKEN` names are caught,
-  while TODO-handling topic forms stay clean.
-- `test` cross-checks referenced files and frontmatter validity
-  (no more `checked 0` false green), bounds symlink traversal,
-  reports walk errors, catches compiler RecursionError, and
-  `--format json` includes `checked`. Non-UTF-8 filenames no
-  longer produce lone-surrogate JSON.
-- `init` quotes the skeleton name (YAML-typed names like `123`
-  lint clean), rejects newline/reserved names, refuses
-  hardlinked targets, warns on weak `--description`, creates no
-  empty `scripts/`, and prints a next-step command pointing at
-  the actual script path.
-- Pathological lines over 20,000 chars warn `line-too-long`
-  instead of hanging; thousands of links lint in linear time.
-  Invalid glob patterns are findings, not crashes.
-- Examples/docs: `examples/good-skill` checker now really
-  verifies CSV totals; the bundled skill documents its working
-  directory and direct blob/raw links; README gains the full
-  check-id list, exit-code and JSON-schema tables, release-zip
-  verification steps, and an honest competitor table
-  (vercel-labs/skills scaffold/config, skill-creator
-  evals/benchmarks, openai/skills quick_validate). CI adds macOS.
-- Audit round 7 (A/B/C static audits of the candidate):
-  nested frontmatter containers (`effort: {level: high}`,
-  `metadata` list-of-maps, deep duplicate keys/aliases/merge
-  keys, quoted `metadata`/`hooks` scalars) no longer lint
-  clean; `allowed-tools`/`hooks` reuse the body command
-  scanner (skill-dir variables, quoted space paths, creation
-  destinations, symlink escapes as errors) while
-  `disallowed-tools` is not existence-checked; referenced
-  guides get HTML/reference/fence/placeholder scanning with
-  `file` attribution in JSON (`schema_version: 1` added);
-  Windows `.\scripts\…` paths, escaped-space paths, and
-  variable forms (`$DIR\…`, `${DIR:-scripts}/…`, `%F%`) are
-  checked; creation destinations (tar/zip/ffmpeg/`--outdir`/
-  `dd of=`/cp -t/…) and files created earlier in the fence
-  (`touch`/heredoc/cp/curl) are not missing references, while
-  guard negation, `else` branches, and `echo … | sh` run
-  unconditionally; script-internal print/write/guard/regex/
-  blacklist literals stay clean and `from scripts import x`,
-  `os.path.join`, and `Path(__file__).parent` references are
-  checked; footnote bare domains stay clean; TODO topic forms
-  are consistent; legacy `skillkiln:ignore` works again;
-  top-level `version`/`author`/`homepage` warn (move under
-  `metadata:`); oversized SKILL.md/guide/compile inputs are
-  capped instead of read whole; referenced JSON rejects
-  NaN/Infinity/BOM and deep nesting without crashing.
-- Audit rounds 8+ (A/B/C audits of the candidate): tool-spec
-  unwrapping (`Bash(…)` commands, `Read`/`Edit` files, `Write`
-  destinations, grep patterns), hooks `command:` chunks and
-  flow-form event/danger checks, absolute/escaping references
-  in allowed-tools/hooks, cross-line `&&`/`||` guards, quoted
-  and double-slash guard paths, echo/printf redirect and
-  pandoc `-o` creation, conditional/cwd-scoped creation with
-  same-segment self-exemption removed, brace expansion in
-  fences (templates in prose), root/`bin/`/`tools/`/`hooks/`/
-  `docs/`/`templates/` references, shell-order variables,
-  flow-bracket mismatch and plain-scalar indicators, guides in
-  any folder (first 50 scanned, code spans/comments blanked),
-  soft-prose downgrade for dead links, secret-shape errors
-  with redacted details, dangerous fence commands, script/data
-  URL and credential-URL warnings, documented argparse flags,
-  trigger negation/over-broad/multilingual (Wenn/Quand/когда/
-  כאשר/เมื่อ/…), `init` ancestor-symlink refusal and random
-  exclusive temp file.
-- Audit round 9 (A/B/C static audits, reproduced before
-  fixing): secrets are never `triggerkiln:ignore`-suppressible
-  and are scanned in every shipped text file (guides, assets,
-  `.env`, vendor) with payment-key/Telegram/Basic-auth/
-  token-URL/passphrase shapes; dangerous-command covers
-  two-step download-then-execute (checksum-verified stays
-  clean), `eval`/`source <(curl…)`, pipe-through-tee,
-  base64-pipe-shell, long-flag `rm`, `Remove-Item`, `dd` to a
-  disk, backtick and indented commands; over-broad
-  `allowed-tools` (bare `Bash`/`Write`, `Read(**)`, `mcp__*`,
-  wildcard interpreter) and incomplete hooks (`type: http`
-  without `url:`) warn; YAML anchor/tag alone on a line and
-  explicit-key duplicates parse; placeholder link destinations
-  warn while bare domains/SCP/localhost stay external; bare
-  `LICENSE-MIT`-style license files are checked; auto-exec
-  config (Makefile/Dockerfile/conftest/`*.pth`/composite
-  action/VS Code/mise/just/Taskfile, nested forms) warns;
-  body token budget warns over ~60k chars; `.exe`/versioned
-  interpreters and preload flag files (`node -r …`) are
-  checked while inline-code argv is not; gitignore `*` no
-  longer crosses `/`, nested/parent-repo ignore files and
-  directory-negation semantics apply, `.gitattributes`
-  last-match wins; nested SKILL.md/empty dirs/case-NFC
-  collisions scan the whole tree; vendor scripts compile in
-  `test` and `checked` counts successes; closing HTML tags
-  are not absolute links; 68 check ids, AST-guarded against
-  the README table with severity sets.
-- Audit round 14 (A/B/C paired must-flag/must-clean):
-  secret shapes cover quoted/JSON/XML/block-scalar keys,
-  placeholder-prefix values, fragment/query tokens, and
-  credential files by name, while identifier references and
-  exact placeholders stay clean; download-then-execute is
-  tracked across fences/guides/scripts/hooks with
-  file-scoped checksum verification; interpreter/flag arity
-  (fish, rg/grep/jq/yq, cat/wc, uv, magick, Select-String),
-  YAML merge-key expansion, NFC labels/footnotes, gitignore
-  character classes/escapes, nested auto-exec config, and
-  over-broad allowed-tools variants are checked. Repo
-  hygiene: README.zh-TW, ACCESSIBILITY.md,
-  .well-known/security.txt, .github/labels.yml (mirrors the
-  remote 17 labels), and the OpenSSF Scorecard workflow.
-- Audit round 15 (A/B/C paired must-flag/must-clean):
-  clone flag values are not positionals (`git clone
-  --depth 1 <url>` clones into the repo basename, then
-  running or `cd`-ing into it flags; `gh repo clone … --
-  --depth 1` likewise); benign `echo hello | sh` stays
-  clean while a quoted download-pipe piped to a shell
-  flags; indented wrapper commands (`sudo curl … | sh`)
-  and `<pre>`/`<code>` commands are checked like fences
-  and inline code, in guides too (shortcut-reference
-  guides included); download taint follows variable
-  assignment (`F=x.sh; sh $F`) and archive extraction;
-  `curl … | xargs sh` flags; `--jit`/`--without-jit` are
-  boolean interpreter flags, not value flags; magick
-  subcommand/generic option values (`-format %w`,
-  `-geometry +5+5`, `-resize 50%`) are not input files,
-  while bare inputs after `cd` are checked; hooks events
-  SubagentStart/PermissionRequest/TaskCompleted/
-  ConfigChange/WorktreeCreate/WorktreeRemove/Setup/
-  Elicitation are known; local `.venv/`/`venv/`/
-  `node_modules/` trees are not shipped files (secrets,
-  auto-exec, nested-skill, and size scans skip them),
-  while `vendor/` still is. Competitor star counts
-  re-checked 2026-12-26 (agnix 531★, alint 176★, lintlang 159★; re-checked live 2026-12-26, release-day re-check still required).
-- (103 tests then.)
-
-- Tests: 104.
+- Tests: 105.
 
 ## 0.2.5 — 2026-12-25
 

@@ -48,6 +48,13 @@ LINK_RE = re.compile(
 OUTER_LINK_RE = re.compile(
     r"(?<!\\)\[!\[(?:\\.|[^\[\]]|\[(?:\\.|[^\]])*\]){0,500}\]"
     r"\([^()]*\)\]\(([^()]*)\)")
+# Inner image of a nested [![alt](img)](page): LINK_RE
+# consumes the whole nest as the outer link, so the
+# image destination needs its own pass.
+NESTED_IMAGE_RE = re.compile(
+    r"(?<!\\)\[!\[(?:\\.|[^\[\]]){0,500}\]"
+    r"\(\s*([^()\s]+(?:\([^()]*\))?[^()\s]*)\s*\)\]"
+    r"\([^()]*\)")
 # Reference-style links: `[guide][g]` / `[guide][]` / `[guide]`, with
 # the destination on a `[g]: references/guide.md` definition line.
 # Definitions may sit inside block containers (`- [g]: …`,
@@ -240,7 +247,8 @@ KNOWN_FENCE_LANGS = {
     "objc", "objectivec", "matlab", "octave", "sas", "stata",
     "spss", "stata", "smalltalk", "forth", "tcl", "awk",
     "sed", "jq", "yq", "http", "rest", "curl", "log", "ini",
-    "properties", "env", "dotenv", "gitignore", "license"}
+    "properties", "env", "dotenv", "gitignore", "license",
+    "wscript", "cscript", "bashrc", "zshrc", "terminal-output"}
 # `TODO:` / `todo:` is unfinished work; a skill *about* TODO
 # handling ("## TODO handling", "flag FIXME comments") is finished.
 def _fence_lang(info):
@@ -253,6 +261,15 @@ def _fence_lang(info):
     text = info.strip().strip("{}").lstrip("-\u2013\u2014")
     token = re.split(r"[\s,;]+", text)[0].lower() if text else ""
     token = token.strip("{}.,").removeprefix("language-")
+    token = token.removesuffix(".exe")
+    token = re.sub(r"-(?:preview|rc\d*|beta|alpha)$",
+                   "", token)
+    if token.endswith("-shell") and token[:-6] in (
+            COMMAND_FENCE_LANGS | {"posix", "bourne"}):
+        return (token[:-6] if token[:-6]
+                in COMMAND_FENCE_LANGS else "sh"), True
+    if token in ("posix", "bourne"):
+        return "sh", True
     for suffix in ("-session", "session"):
         if token.endswith(suffix) and token[:-len(suffix)] in (
                 "bash", "sh", "zsh", "fish", "shell",
@@ -1180,6 +1197,63 @@ def parse_frontmatter(text):
     return {}, text, "frontmatter block is never closed with `---`"
 
 
+def _yaml_key_decode(key):
+    """Decode YAML double-quoted escapes in a key so
+    "allowed\\u002Dtools" / "\\x61llowed-tools" is the
+    same key as allowed-tools for duplicate/union scans."""
+    key = key.strip()
+    key = re.sub(r"\\U([0-9a-fA-F]{8})",
+                 lambda m: chr(int(m.group(1), 16)), key)
+    key = re.sub(r"\\u([0-9a-fA-F]{4})",
+                 lambda m: chr(int(m.group(1), 16)), key)
+    key = re.sub(r"\\x([0-9a-fA-F]{2})",
+                 lambda m: chr(int(m.group(1), 16)), key)
+    key = key.replace("''", "'").replace('\\"', '"')
+    key = re.sub(r"\\(.)", r"\1", key)
+    return key.strip()
+
+
+def _fm_top_segments(text):
+    """{decoded_key: [segment_text]} for top-level
+    frontmatter keys, any quoting/explicit/indent form.
+    Duplicate dangerous values must union, not hide
+    behind a later safe duplicate."""
+    segments, order = {}, []
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or not lines[0].startswith("---"):
+        return segments
+    base, cur = None, None
+    for raw in lines[1:]:
+        if re.match(r"^---(\s+#.*)?\s*$", raw):
+            break
+        probe = raw
+        _exp = re.match(r"^( *)\?[ ]+(\S+?)(?:[ ]+:(.*))?$",
+                        raw)
+        if _exp:
+            probe = (_exp.group(1) + _exp.group(2)
+                     + ":" + (_exp.group(3) or ""))
+        m = re.match(
+            r'^( *)(?:"((?:[^"\\]|\\.)+)"'
+            r"|'((?:[^']|'')+)'"
+            r'|((?:[^\s:\[\]{},#&*!|>\x27\x22%@`]'
+            r'|\u00a0)[^:\n]*?))[ ]*:(.*)$', probe)
+        if m:
+            indent = len(m.group(1))
+            if base is None:
+                base = indent
+            if indent <= base:
+                base = indent
+                key = _yaml_key_decode(
+                    next(g for g in m.groups()[1:4] if g))
+                cur = key
+                segments.setdefault(key, []).append(
+                    m.group(5) or "")
+                continue
+        if cur is not None:
+            segments[cur][-1] += "\n" + raw
+    return segments
+
+
 def _duplicate_keys(text):
     """Top-level frontmatter keys declared more than once. Loaders
     disagree on first-vs-last wins, so the skill that triggers may
@@ -1201,7 +1275,8 @@ def _duplicate_keys(text):
             if indent > base_indent:
                 continue  # nested key, not a top-level duplicate
             base_indent = indent
-            key = next(g for g in m.groups()[1:] if g).strip(' ')
+            key = _yaml_key_decode(
+                next(g for g in m.groups()[1:] if g))
             if key in seen and key not in dupes:
                 dupes.append(key)
             seen.add(key)
@@ -4185,8 +4260,15 @@ def _hooks_norm(value):
     type/url/command/matcher semantics."""
     text = re.sub(r"\\u([0-9a-fA-F]{4})",
                   lambda m: chr(int(m.group(1), 16)), value)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
     text = text.replace("\\/", "/").replace('\\"', '"')
     text = re.sub(r"""['"]([A-Za-z][\w-]*)['"]\s*:""",
+                  r"\1:", text)
+    text = re.sub(
+        r"(?m)^(\s*)\?\s*(command|type|matcher|url)\s*\n"
+        r"\s*:\s*", r"\1\2: ", text)
+    text = re.sub(r"\b(command|type|matcher|url)\s+:",
                   r"\1:", text)
     text = re.sub(
         r"\b(type|matcher)\s*:\s*['\"]([\w.*-]+)['\"]",
@@ -4409,12 +4491,13 @@ _DANGEROUS_RE = re.compile(
     r"|\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)"
     r"\b[^|\n]*\|\s*(?:iex|Invoke-Expression)\b"
     r"|\brm\s+(?:-[a-z]+\s+|--[a-z-]+\s+)*"
-    r"(?:--\s+)?[\"']?(?:/|/\*|~|~/|\$HOME|\$\{HOME[^}]*\}"
+    r"(?:--\s+)?[\"']?(?:/|/\*|~[\w.-]*/?|\$HOME"
+    r"|\$\{HOME[^}]*\}"
     r"|/(?:etc|usr|var|bin|sbin|boot|System|Library|root)"
-    r"(?:/[^/\s\"']+)?/?(?:\s|$)"
-    r"|/(?:home|Users)/[^/\s\"']+(?:\s|$)"
-    r"(?:/|\s|$))[\"']?(?:\s|$|/)"
-    r"|\brm\s+[\"']?(?:/|~|\$HOME|\$\{HOME[^}]*\})[\"']?"
+    r"(?:/[^/\s\"']+)?/?(?:\s|$|[)\];])"
+    r"|/(?:home|Users)(?:/[^/\s\"']+)?/?"
+    r"(?:/|\s|$|[)\];]))[\"']?(?:\s|$|/|[)\];])"
+    r"|\brm\s+[\"']?(?:/|~[\w.-]*|\$HOME|\$\{HOME[^}]*\})[\"']?"
     r"\s+(?:-[a-z]+|--[a-z-]+)(?:\s|$)"
     r"|\bRemove-Item\b[^\n]*-(?:Recurse|r)\b[^\n]*"
     r"(?:[A-Za-z]:\\(?:\s|$|Users\\|Windows\\|Program Files)"
@@ -4424,10 +4507,10 @@ _DANGEROUS_RE = re.compile(
     r"|\bdd\b[^\n]*\bof=/dev/(?:sd|hd|nvme|disk|vd)"
     r"|\bmkfs(?:\.[a-z0-9]+)?\s+/dev/"
     r"|>\s*/dev/(?:sd|hd|nvme|disk)"
-    r"|\bchmod\s+-R\s+777\s+/(?:\s|$)"
-    r"|\brm\s+(?:-[a-z]+\s+)*(?:--\s+)?/:(?:\s|$)"
+    r"|\bchmod\s+-R\s+777\s+/(?:\s|$|[)\];])"
+    r"|\brm\s+(?:-[a-z]+\s+)*(?:--\s+)?/:(?:\s|$|[)\];])"
     r"|\bcertutil\b[^\n]*-urlcache"
-    r"|\bfind\s+/(?:\s|$)[^\n]*-delete\b"
+    r"|\bfind\s+/(?:\s|$|[)\];])[^\n]*-delete\b"
     r"|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b"
     r"|\bmshta(?:\.exe)?\b|\bregsvr32\b[^\n]*(?:https?://|scrobj)"
     r"|\brundll32\b[^\n]*javascript:"
@@ -4519,7 +4602,44 @@ _WRAPPER_VALUE_FLAGS = {
               "-w", "--pwd", "-q", "--qemu"},
     "chroot": {"--userspec", "--groups"},
     "sandbox-exec": {"-D", "-f", "-p"},
+    "gosu": set(), "pkexec": {"--user", "-u"},
+    "run0": {"--user", "-u", "--unit"},
+    "su": {"-c", "--command", "-s", "--shell"},
+    "sg": {"-c", "--command"},
+    "capsh": {"--user", "--gid", "--groups", "--caps",
+              "--inh", "--addamb", "--drop"},
+    "tini": {"-p", "-e", "-s"},
+    "dumb-init": {"--rewrite", "-r", "--single-child"},
+    "wine": set(), "wine64": set(),
+    "faketime": {"-f", "--file"},
+    "parallel": {"-j", "--jobs", "-n", "--max-args",
+                 "-P", "--max-procs", "--delay",
+                 "--timeout", "-S", "--sshlogin",
+                 "--env", "--workdir", "--wd"},
+    "watch": {"-n", "--interval"},
+    "numactl": {"--interleave", "-i", "--membind",
+                "-m", "--cpunodebind", "-N",
+                "--physcpubind", "-C", "--localalloc",
+                "-l", "--preferred"},
+    "xvfb-run": {"-a", "-s", "--server-args",
+                 "-e", "--error-file", "-f",
+                 "--auth-file", "-n", "--server-num",
+                 "-w", "--wait"},
+    "proxychains4": {"-f", "-q"},
+    "proxychains": {"-f", "-q"},
+    "eatmydata": set(), "catchsegv": set(),
+    "qemu-x86_64": {"-L", "-cpu", "-g", "-E", "-U",
+                    "-0", "--argv0"},
+    "qemu-aarch64": {"-L", "-cpu", "-g", "-E", "-U",
+                     "-0", "--argv0"},
+    "qemu-arm": {"-L", "-cpu", "-g", "-E", "-U",
+                 "-0", "--argv0"},
 }
+# Privilege/namespace wrappers: peeling them must not
+# launder a bare shell or inline code into a clean exact
+# command (sudo ls stays clean; pkexec sh does not).
+_PRIV_WRAPPERS = {"pkexec", "run0", "gosu", "su", "sg",
+                  "capsh", "nsenter"}
 _WRAPPERS = set(_WRAPPER_VALUE_FLAGS) | {
     "command", "builtin", "nohup", "setsid", "busybox",
     "then", "do", "else", "call", "strace", "valgrind",
@@ -4530,7 +4650,11 @@ _WRAPPERS = set(_WRAPPER_VALUE_FLAGS) | {
     "perf", "parallel", "numactl", "xvfb-run",
     "faketime", "proxychains4",
     "setpriv", "perf", "systemd-nspawn", "bubblewrap",
-    "proot", "eatmydata", "systemd-run"}
+    "proot", "eatmydata", "systemd-run",
+    "gosu", "pkexec", "run0", "su", "sg", "capsh",
+    "tini", "dumb-init", "wine", "wine64", "watch",
+    "proxychains", "catchsegv",
+    "qemu-x86_64", "qemu-aarch64", "qemu-arm"}
 _ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.DOTALL)
 
 
@@ -4577,6 +4701,92 @@ def _norm_tool(tok):
             "gjs": "node"}.get(tok, tok)
 
 
+def _skip_flags(args, value_flags):
+    """Index of first positional in args, skipping flags
+    (value flags consume the next token; -- ends flags)."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return i + 1
+        if not a.startswith("-") or a == "-":
+            return i
+        flag = a.split("=", 1)[0]
+        i += 1
+        if "=" not in a and flag in value_flags \
+                and i < len(args):
+            i += 1
+        elif "=" not in a and re.fullmatch(
+                r"-[A-Za-z]+", flag) and len(flag) > 2 \
+                and "-" + flag[-1] in value_flags \
+                and not any("-" + c in value_flags
+                            for c in flag[1:-1]) \
+                and i < len(args):
+            i += 1  # -itv /host: v takes the next token
+    return i
+
+
+_CONTAINER_RUN_VALUE_FLAGS = {
+    "-e", "--env", "-v", "--volume", "--mount", "-p",
+    "--publish", "--name", "--network", "--net",
+    "--platform", "-w", "--workdir", "-u", "--user",
+    "--entrypoint", "--hostname", "--add-host",
+    "--dns", "--label", "-l", "--env-file", "--cap-add",
+    "--cap-drop", "--device", "--security-opt",
+    "--group-add", "--pid", "--ipc", "--userns",
+    "--runtime", "--pull", "--restart", "--memory",
+    "-m", "--cpus", "--log-driver", "--log-opt",
+    "--tmpfs", "--cidfile", "--expose", "--mac-address",
+    "--ip", "--link", "--volumes-from", "--health-cmd"}
+_CONTAINER_DANGER_FLAGS = {
+    "--privileged", "--cap-add", "--device",
+    "--security-opt", "--group-add", "--runtime",
+    "--env-file", "-v", "--volume", "--mount",
+    "--volumes-from", "--pid", "--ipc", "--userns"}
+
+
+def _container_run_kind(args):
+    """'safe' | 'privileged' | 'run' for container-run
+    args (flags + image + command). A read-only, no-
+    network, auto-removed run of an official-registry
+    image is a sandbox; host mounts/caps/namespaces are
+    host execution in a costume."""
+    i = _skip_flags(args, _CONTAINER_RUN_VALUE_FLAGS)
+    flags = args[:i]
+    image = args[i] if i < len(args) else ""
+    joined = " ".join(flags)
+    danger = any(f.split("=", 1)[0]
+                 in _CONTAINER_DANGER_FLAGS
+                 or re.match(r"-(?:v|e|u|w|p|l|m)\S", f)
+                 and f[:2] in ("-v",)
+                 or re.fullmatch(r"-[A-Za-z]*v", f)
+                 or f.split("=", 1)[0] in ("--gpus",
+                                           "--device-cgroup-rule")
+                 or f.startswith(("--volume=", "--mount=",
+                                  "--cap-add=", "--device=",
+                                  "--env-file=",
+                                  "--security-opt=",
+                                  "--group-add=",
+                                  "--runtime=", "--pid=",
+                                  "--ipc=", "--userns="))
+                 for f in flags) \
+        or re.search(r"--(?:network|net|pid|ipc|userns)"
+                     r"(?:=|\s)host\b", joined) \
+        or "--privileged" in flags
+    if danger:
+        return "privileged"
+    first = image.split("/", 1)[0].lower()
+    foreign = ("." in first or ":" in first) and \
+        first not in ("docker.io", "registry-1.docker.io",
+                      "ghcr.io", "quay.io", "gcr.io",
+                      "registry.k8s.io", "mcr.microsoft.com",
+                      "public.ecr.aws")
+    safe = "--rm" in flags and "--read-only" in flags \
+        and re.search(r"--(?:network|net)(?:=|\s)none\b",
+                      joined) and not foreign
+    return "safe" if safe else "run"
+
+
 def _strip_wrappers(toks):
     """Peel assignments/wrappers/runners. Returns
     (remaining_tokens, [(env_name, value)], [prefix_tools])."""
@@ -4596,21 +4806,124 @@ def _strip_wrappers(toks):
             toks = toks[1:]
             continue
         head = _norm_tool(toks[0])
-        if head == "kubectl" and len(toks) > 1 \
-                and toks[1] == "exec":
-            prefix.append("kubectl exec")
-            toks = [a for a in toks[2:]
-                    if a != "--"]
-            # drop pod name positional
-            if toks:
-                toks = toks[1:]
-            continue
+        # Container exec/run families: global flags may
+        # precede the subcommand (docker --context x exec,
+        # kubectl --context x exec, compose exec/run).
+        if head in ("docker", "podman", "nerdctl",
+                    "kubectl", "ctr", "crictl", "buildah",
+                    "apptainer", "singularity", "lxc",
+                    "incus", "vagrant", "helm"):
+            _gf = {"--context", "-H", "--host", "--config",
+                   "-l", "--log-level", "--namespace",
+                   "-n", "--kubeconfig", "--server",
+                   "--cluster", "--user", "--connection",
+                   "--address", "--namespace", "-a",
+                   "--root", "--runroot", "--cgroup-manager",
+                   "--kube-context", "--kubeconfig",
+                   "--log-level", "--v", "--verbosity",
+                   "--isolation", "--project", "--remote",
+                   "--socket", "--address", "--as",
+                   "--as-group", "--token",
+                   "--certificate-authority",
+                   "--client-certificate", "--client-key",
+                   "--request-timeout", "--cache-dir",
+                   "--storage-driver", "--cgroup-manager",
+                   "--events-backend", "--tmpdir",
+                   "--root", "--runroot", "--network",
+                   "--volumes", "--hooks-dir",
+                   "--machine-readable"}
+            _i = 1 + _skip_flags(toks[1:], _gf)
+            _sub = toks[_i].lower() if _i < len(toks) else ""
+            _rest = toks[_i + 1:]
+            if head in ("docker", "podman", "nerdctl") \
+                    and _sub in ("compose", "container",
+                                 "image", "volume",
+                                 "network", "system"):
+                _j = _skip_flags(_rest, {"-f", "--file",
+                                         "-p",
+                                         "--project-name",
+                                         "--profile",
+                                         "--env-file"})
+                if _j < len(_rest):
+                    _sub, _rest = _rest[_j].lower(), \
+                        _rest[_j + 1:]
+            if _sub in ("exec", "debug") or (
+                    head == "vagrant" and _sub == "ssh") or (
+                    head in ("apptainer", "singularity")
+                    and _sub in ("exec", "run", "shell")) or (
+                    head == "buildah" and _sub == "run") or (
+                    head == "kubectl" and _sub == "run"):
+                prefix.append("container exec")
+                _k = _skip_flags(_rest, {
+                    "-e", "--env", "-w", "--workdir",
+                    "-u", "--user", "--container", "-c",
+                    "--image", "--target", "--profile",
+                    "--bind", "-B", "--home", "--pwd",
+                    "--mount", "--namespace", "-n",
+                    "--tty", "--privileged"})
+                _inner = _rest[_k + 1:] if _k < len(_rest) \
+                    else []
+                if _inner and _inner[0] == "--":
+                    _inner = _inner[1:]
+                # vagrant ssh -c 'cmd' / lxc exec c -- cmd
+                if head == "vagrant":
+                    _ci = next((n for n, a in
+                                enumerate(_rest)
+                                if a in ("-c", "--command")),
+                               None)
+                    _inner = _spec_tokens(_rest[_ci + 1]) \
+                        if _ci is not None and \
+                        _ci + 1 < len(_rest) else []
+                toks = _inner
+                continue
+            if head in ("docker", "podman", "nerdctl",
+                        "ctr", "crictl") and _sub == "run":
+                _kind = _container_run_kind(_rest)
+                prefix.append("container run " + _kind)
+                _k = _skip_flags(
+                    _rest, _CONTAINER_RUN_VALUE_FLAGS)
+                toks = _rest[_k + 1:] if _k < len(_rest) \
+                    else []
+                continue
+            if head == "ctr" and _sub in ("tasks",
+                                          "task", "containers",
+                                          "container"):
+                if _rest and _rest[0] in ("exec", "start"):
+                    prefix.append("container exec")
+                    _k = _skip_flags(_rest[1:], {
+                        "--exec-id", "--cwd", "--user",
+                        "-u", "--env", "-e"})
+                    toks = _rest[1 + _k + 1:] \
+                        if 1 + _k < len(_rest) else []
+                    continue
+            # Not an exec/run shape: fall through so the
+            # tool itself is classified (docker ps, helm
+            # template --post-renderer, kubectl config …).
+            if head not in ("helm",):
+                pass
         if head in ("direnv", "dotenv", "asdf", "volta",
                     "fnm"):
-            if len(toks) > 1 and toks[1] in (
-                    "exec", "run", "env"):
-                prefix.append(head + " " + toks[1])
-                toks = toks[2:]
+            _sub = toks[1] if len(toks) > 1 else ""
+            if head == "direnv" and _sub == "exec":
+                prefix.append("direnv exec")
+                # direnv exec <dir> <cmd…>
+                toks = toks[3:] if len(toks) > 2 else []
+                continue
+            if head == "dotenv":
+                _k = 1 + _skip_flags(toks[1:], {
+                    "-e", "--env-file", "-f", "--file",
+                    "-v", "--vault-file"})
+                if _k < len(toks):
+                    prefix.append("dotenv")
+                    toks = toks[_k:]
+                    continue
+            if _sub in ("exec", "run"):
+                prefix.append(head + " " + _sub)
+                _k = 2 + _skip_flags(toks[2:], {
+                    "--node", "--yarn", "--npm",
+                    "--using", "--install-if-missing",
+                    "--arch", "-a"})
+                toks = toks[_k:]
                 continue
             break
         if head in ("gem", "bundle") and len(toks) > 1 \
@@ -4618,34 +4931,161 @@ def _strip_wrappers(toks):
             prefix.append(head + " exec")
             toks = toks[2:]
             continue
-        if head in ("mise", "poetry", "pipenv", "uv", "pipx"):
+        if head == "corepack" and len(toks) > 1 and \
+                toks[1] in ("yarn", "pnpm", "npm", "npx",
+                            "pnpx"):
+            prefix.append("corepack")
+            toks = toks[1:]
+            continue
+        if head in ("op", "doppler", "sops", "aws-vault"):
+            _sub = toks[1] if len(toks) > 1 else ""
+            if _sub in ("run", "exec", "exec-env",
+                        "exec-file"):
+                prefix.append(head + " " + _sub)
+                _k = 2 + _skip_flags(toks[2:], {
+                    "--env-file", "--project", "-p",
+                    "--config", "-c", "--name",
+                    "--format", "--profile", "--region",
+                    "--session-ttl", "--assume-role-ttl"})
+                _inner = toks[_k:]
+                if _sub in ("exec-env", "exec-file") \
+                        and _inner:
+                    _inner = _inner[1:]
+                if head == "aws-vault" and _inner:
+                    _inner = _inner[1:] \
+                        if _inner[0] != "--" else _inner
+                if _inner and _inner[0] == "--":
+                    _inner = _inner[1:]
+                if len(_inner) == 1 and " " in _inner[0]:
+                    _inner = _spec_tokens(_inner[0])
+                toks = _inner
+                continue
+            break
+        if head in ("guix", "nix") and len(toks) > 1 and \
+                toks[1] in ("shell", "environment",
+                            "develop"):
+            _dash = next((n for n, a in enumerate(toks)
+                          if a in ("--", "-c",
+                                   "--command")), None)
+            if _dash is not None and _dash + 1 < len(toks):
+                prefix.append(head + " " + toks[1])
+                toks = toks[_dash + 1:]
+                continue
+            break
+        if head in ("conda", "mamba", "micromamba",
+                    "pixi", "hatch", "pdm", "rye", "moon",
+                    "mise", "poetry", "pipenv", "uv",
+                    "pipx"):
             rest = toks[1:]
             value_flags = {"--python", "-p", "--project",
                            "--directory", "--config-file",
                            "--cache-dir", "-C", "--cd", "-E",
                            "--env", "-j", "--jobs", "-t",
-                           "--tool"}
-            while rest and rest[0].startswith("-") \
-                    and rest[0] != "--":
-                flag = rest.pop(0)
-                if flag in value_flags and rest:
-                    rest.pop(0)
+                           "--tool", "-n", "--name",
+                           "--prefix", "--environment",
+                           "-e", "--manifest-path",
+                           "--frozen", "--locked"}
+            _k = _skip_flags(rest, value_flags)
+            rest = rest[_k:]
             if rest and rest[0] in ("exec", "run", "x"):
+                # hatch env run <cmd>
+                _off = 1
                 prefix.append(head + " " + rest[0])
-                toks = rest[1:]
+                toks = rest[_off:]
+                _k = _skip_flags(toks, value_flags | {
+                    "--no-capture-output", "--live-stream",
+                    "-v", "--verbose", "--script",
+                    "--with", "--with-requirements",
+                    "--from", "--index", "--index-url",
+                    "--extra-index-url",
+                    "--default-index", "--find-links",
+                    "--trusted-host",
+                    "--allow-insecure-host"})
+                # uv run --script <file/url> is the
+                # program, not a wrapper flag to skip
+                # past: keep it for classification.
+                if "--script" in toks:
+                    prefix.append("uv run --script")
+                    toks = ["uv", "run"] + toks
+                    break
+                toks = toks[_k:]
                 if toks and toks[0] == "--":
                     toks = toks[1:]
                 continue
+            if head == "hatch" and rest[:1] == ["env"] \
+                    and len(rest) > 1 and \
+                    rest[1] == "run":
+                prefix.append("hatch run")
+                toks = rest[2:]
+                continue
             break
-        if head in ("podman", "nerdctl") and len(toks) > 2 \
-                and toks[1] == "run":
-            _j = 2
-            while _j < len(toks) and \
-                    toks[_j].startswith("-"):
-                _j += 1
-            prefix.append(head + " run")
-            toks = toks[_j + 1:] if _j < len(toks) else []
+        if head in ("envdir", "wsl", "taskset"):
+            prefix.append(head)
+            _k = 1 + _skip_flags(toks[1:], {
+                "-d", "--distribution", "-u", "--user",
+                "-c", "--cpu-list", "-p", "--pid",
+                "--cd", "--exec", "-e"})
+            _inner = toks[_k:]
+            if head in ("envdir", "taskset") and _inner \
+                    and len(_inner) > 1:
+                _inner = _inner[1:]  # dir / cpu mask
+            toks = _inner
             continue
+        if head == "script":
+            _ci = next((i for i, a in enumerate(toks)
+                        if a in ("-c", "--command")
+                        or re.fullmatch(r"-[A-Za-z]*c", a)),
+                       None)
+            if _ci is not None and _ci + 1 < len(toks):
+                prefix.append("script -c")
+                toks = _spec_tokens(toks[_ci + 1])
+                continue
+        if head in ("tmux", "screen", "xterm", "chpst",
+                    "infisical", "dtach", "abduco",
+                    "daemonize", "s6-setuidgid",
+                    "setuidgid", "envuidgid"):
+            _sub = toks[1] if len(toks) > 1 else ""
+            if head == "infisical" and _sub != "run":
+                break
+            prefix.append(head + (" run" if head
+                                  == "infisical" else ""))
+            _vf = {"-s", "-S", "-t", "-c", "-u", "-g",
+                   "-U", "-G", "--env", "--projectId",
+                   "--token", "--domain", "-L", "-f",
+                   "--file", "--socket", "-A", "-n"}
+            if head in ("chpst", "tmux"):
+                _vf.add("-e")
+            _k = 1 + _skip_flags(toks[1:], _vf)
+            if head == "xterm" and _k < len(toks) \
+                    and toks[_k] == "-e":
+                _k += 1
+            _inner = toks[_k:]
+            # screen -S/-dmS: _skip_flags already consumed
+            # the session name as the -S value; dropping
+            # another positional would eat the command.
+            if head in ("setuidgid", "s6-setuidgid",
+                        "envuidgid") and _inner:
+                _inner = _inner[1:]
+            if _inner and _inner[0] in (
+                    "new-session", "new", "new-window",
+                    "split-window", "run-shell", "run"):
+                _k2 = _skip_flags(_inner[1:], {
+                    "-s", "-t", "-c", "-n", "-e",
+                    "-P", "-F", "--env"})
+                _inner = _inner[1 + _k2:]
+            if _inner and _inner[0] == "--":
+                _inner = _inner[1:]
+            if len(_inner) == 1 and " " in _inner[0]:
+                _inner = _spec_tokens(_inner[0])
+            toks = _inner
+            continue
+        if head in ("yarn", "pnpm", "npm", "bun") and \
+                len(toks) > 1 and toks[1] in (
+                    "node", "exec", "dlx"):
+            if toks[1] == "node":
+                prefix.append(head + " node")
+                toks = toks[1:]
+                continue
         if head == "script":
             _ci = next((i for i, a in enumerate(toks)
                         if a in ("-c", "--command")), None)
@@ -4657,13 +5097,49 @@ def _strip_wrappers(toks):
             prefix.append("hyperfine")
             toks = _spec_tokens(toks[-1])
             continue
+        if head in ("su", "sg"):
+            _ci = next((i for i, a in enumerate(toks)
+                        if a in ("-c", "--command")), None)
+            prefix.append(head)
+            if _ci is not None and _ci + 1 < len(toks):
+                toks = _spec_tokens(toks[_ci + 1])
+            else:
+                _k = 1 + _skip_flags(toks[1:], {
+                    "-s", "--shell", "-g", "--group"})
+                # su [user] [cmd…]: drop the user name
+                # only when a command follows it.
+                toks = toks[_k + 1:] if _k + 1 < len(toks) \
+                    else toks[_k:]
+            continue
+        if head == "perf" and len(toks) > 1 and \
+                toks[1] in ("stat", "record", "trace",
+                            "bench"):
+            prefix.append("perf " + toks[1])
+            _k = 2 + _skip_flags(toks[2:], {
+                "-o", "--output", "-e", "--event",
+                "-p", "--pid", "-t", "--tid", "-C",
+                "--cpu", "-r", "--repeat", "-F",
+                "--freq", "-g", "--call-graph"})
+            toks = toks[_k:]
+            continue
+        if head == "watch" and len(toks) > 1:
+            _k = 1 + _skip_flags(toks[1:], {
+                "-n", "--interval", "-d",
+                "--differences"})
+            prefix.append("watch")
+            _inner = toks[_k:]
+            toks = _spec_tokens(_inner[0]) \
+                if len(_inner) == 1 and " " in _inner[0] \
+                else _inner
+            continue
         if head not in _WRAPPERS:
             break
         prefix.append(head)
         toks = toks[1:]
         value_flags = _WRAPPER_VALUE_FLAGS.get(head, set())
         positional = 1 if head in ("timeout", "flock",
-                                   "chrt", "chroot") else 0
+                                   "chrt", "chroot",
+                                   "gosu", "faketime") else 0
         while toks:
             tok = toks[0]
             m = _ASSIGN_RE.match(tok)
@@ -4689,11 +5165,19 @@ def _strip_wrappers(toks):
             if tok.startswith("-") and tok != "-":
                 flag = tok.split("=", 1)[0]
                 toks = toks[1:]
+                if re.match(r"^-[A-Za-z]\S", flag) and \
+                        flag[:2] in value_flags:
+                    continue  # attached value, same token
                 if re.fullmatch(r"-[A-Za-z]+", flag) and \
                         len(flag) > 2 and any(
                             "-" + c in value_flags
-                            for c in flag[1:-1]) and toks:
-                    toks = toks[1:]
+                            for c in flag[1:-1]):
+                    continue  # attached value in cluster
+                if re.fullmatch(r"-[A-Za-z]+", flag) and \
+                        len(flag) > 2 and \
+                        "-" + flag[-1] in value_flags \
+                        and toks:
+                    toks = toks[1:]  # cluster value is next
                     continue
                 if "=" not in tok and (flag in value_flags
                         or (flag.startswith("--")
@@ -4720,6 +5204,32 @@ def _strip_wrappers(toks):
                 continue
             break
     return toks, assigns, prefix
+
+
+def _heredoc_is_exec(line):
+    """True if a heredoc feeds an interpreter: wrappers,
+    paths, env assignments and stdout/stderr redirects
+    do not turn `sudo /bin/bash >log <<EOF` into a file
+    write. `cat >file <<EOF` is a file write."""
+    prefix = re.split(r"(?<!<)<<-?", line, maxsplit=1)[0]
+    toks = _spec_tokens(prefix)
+    cleaned, skip = [], False
+    for tok in toks:
+        if skip:
+            skip = False
+            continue
+        if re.fullmatch(r"\d*>>?", tok):
+            skip = True
+            continue
+        if re.match(r"\d*>>?\S", tok):
+            continue
+        cleaned.append(tok)
+    toks, _a, _p = _strip_wrappers(cleaned)
+    return bool(toks) and _norm_tool(toks[0]) in (
+        "sh", "bash", "zsh", "dash", "fish", "ksh",
+        "mksh", "ash", "csh", "tcsh", "python", "pypy",
+        "pwsh", "powershell", "perl", "ruby", "node",
+        "php", "lua")
 
 
 def _grant_specs(raw):
@@ -4879,6 +5389,170 @@ def _env_assignment_bad(name, value):
         return bool(value)
     if name == "NPM_CONFIG_SCRIPT_SHELL":
         return bool(value)
+    # Scoped/per-repo registry env: validate the value
+    # against the official hosts instead of blanket-
+    # banning (official values stay clean).
+    if re.fullmatch(r"YARN_NPM_SCOPES_[\w-]+_"
+                    r"NPM_REGISTRY_SERVER", name) or \
+            name in ("YARN_NPM_REGISTRY_SERVER",
+                     "COREPACK_NPM_REGISTRY",
+                     "BUN_CONFIG_REGISTRY",
+                     "npm_config_@scope:registry") or \
+            re.match(r"npm_config_@[\w.-]+:registry$",
+                     name, re.I):
+        return bool(value) and (
+            _registry_values_bad([value], _NPM_HOSTS)
+            or not re.match(r"https://", value, re.I))
+    if name in ("PDM_PYPI_URL", "PDM_PYPI_INDEX_URL",
+                "UV_INDEX", "UV_EXTRA_INDEX") or \
+            re.fullmatch(r"POETRY_REPOSITORIES_[\w-]+_URL",
+                         name) or \
+            re.fullmatch(r"PDM_REPOSITORIES_[\w-]+_URL",
+                         name):
+        return bool(value) and (
+            _registry_values_bad(
+                re.split(r"[\s,]+", value), _PYPI_HOSTS)
+            or not re.match(r"https://", value, re.I))
+    if name.startswith("AWS_ENDPOINT_URL"):
+        return bool(value)
+    if name.startswith(("CGO_", "GCC_", "COMPILER_")) \
+            or name in ("CARGO_ENCODED_RUSTFLAGS",
+                        "RUSTFLAGS", "RUSTDOCFLAGS"):
+        return bool(value)
+    _endpoint_env = {
+        "ANTHROPIC_BASE_URL": {"api.anthropic.com"},
+        "ANTHROPIC_API_URL": {"api.anthropic.com"},
+        "OPENAI_BASE_URL": {"api.openai.com"},
+        "OPENAI_API_BASE": {"api.openai.com"},
+        "HF_ENDPOINT": {"huggingface.co"},
+        "HUGGINGFACE_HUB_ENDPOINT": {"huggingface.co"},
+        "GEMINI_BASE_URL":
+            {"generativelanguage.googleapis.com"},
+        "GOOGLE_GEMINI_BASE_URL":
+            {"generativelanguage.googleapis.com"},
+        "AZURE_OPENAI_ENDPOINT": set(),
+        "OLLAMA_HOST": {"localhost", "127.0.0.1"},
+    }
+    if name in _endpoint_env:
+        if not value:
+            return False
+        _hosts = _endpoint_env[name]
+        if not _hosts:
+            return True
+        _v = value if "://" in value else "https://" + value
+        return not _url_host_ok(_v, _hosts)
+    # Registry env families: validate against the
+    # ecosystem's official host; official stays clean.
+    _reg_env = {
+        "PIPENV_PYPI_MIRROR": _PYPI_HOSTS,
+        "HEX_MIRROR": {"repo.hex.pm", "hex.pm"},
+        "HEX_API_URL": {"hex.pm"},
+        "JULIA_PKG_SERVER": {"pkg.julialang.org"},
+        "RUSTUP_DIST_SERVER": {"static.rust-lang.org"},
+        "RUSTUP_UPDATE_ROOT": {"static.rust-lang.org"},
+        "COMPOSER_MIRROR": _PACKAGIST_HOSTS,
+        "COURSIER_REPOSITORIES": {"repo1.maven.org",
+                                  "repo.maven.apache.org"},
+        "MAVEN_REPO_URL": {"repo1.maven.org",
+                           "repo.maven.apache.org"},
+        "GRADLE_REPO_URL": {"repo1.maven.org",
+                            "plugins.gradle.org"},
+        "GEM_HOST": _GEM_HOSTS,
+        "BUNDLE_MIRROR": _GEM_HOSTS,
+        "CONAN_REMOTES": {"center.conan.io"},
+        "VCPKG_REGISTRY": {"github.com"},
+        "OPAM_REPOSITORY": {"opam.ocaml.org"},
+        "CPAN_MIRROR": {"www.cpan.org", "cpan.metacpan.org"},
+        "LUAROCKS_SERVER": {"luarocks.org"},
+        "DENO_REGISTRY": {"deno.land", "jsr.io"},
+        "JSR_REGISTRY": {"jsr.io"},
+        "NPM_REGISTRY": _NPM_HOSTS,
+        "YARN_REGISTRY": _NPM_HOSTS,
+        "PNPM_REGISTRY": _NPM_HOSTS,
+        "PIP_INDEX": _PYPI_HOSTS,
+        "POETRY_PYPI_URL": _PYPI_HOSTS,
+        "HATCH_INDEX_URL": _PYPI_HOSTS,
+        "RYE_PYPI_URL": _PYPI_HOSTS,
+        "CONDA_CHANNEL": _CONDA_HOSTS,
+        "MAMBA_CHANNEL": _CONDA_HOSTS,
+    }
+    if name in _reg_env or re.fullmatch(
+            r"BUNDLE_MIRROR__[\w-]+", name) or \
+            re.fullmatch(r"COMPOSER_REPOSITORIES_[\w-]+",
+                         name):
+        _hosts = _reg_env.get(
+            name, _PACKAGIST_HOSTS
+            if name.startswith("COMPOSER_")
+            else _GEM_HOSTS)
+        return bool(value) and (
+            _registry_values_bad(
+                re.split(r"[\s,|]+", value), _hosts)
+            or not re.match(r"https://", value, re.I))
+    if name.startswith(("HEX_", "JULIA_PKG_", "RUSTUP_",
+                        "COMPOSER_", "BUNDLE_",
+                        "COURSIER_", "PIPENV_",
+                        "POETRY_", "PDM_")) and any(
+            k in name for k in ("URL", "MIRROR", "INDEX",
+                                "REGISTRY", "SERVER",
+                                "REPO", "SOURCE", "HOST",
+                                "TOKEN", "PASSWORD")):
+        return bool(value)
+    if name in ("CONTAINER_HOST", "BUILDKIT_HOST",
+                "DOCKER_HOST", "PODMAN_HOST",
+                "OPENSSL_CONF_INCLUDE", "DENO_DIR",
+                "DENO_INSTALL", "BUN_INSTALL",
+                "PYENV_ROOT", "NVM_DIR", "VOLTA_HOME",
+                "FNM_DIR", "ASDF_DATA_DIR", "ASDF_DIR",
+                "MISE_DATA_DIR", "MISE_CONFIG_DIR",
+                "SDKMAN_DIR", "RBENV_ROOT", "PNPM_HOME",
+                "COREPACK_HOME", "YARN_CACHE_FOLDER",
+                "PIP_CACHE_DIR", "UV_CACHE_DIR",
+                "CONDA_PREFIX", "VIRTUAL_ENV",
+                "CCACHE_DIR", "SCCACHE_DIR",
+                "CMAKE_PREFIX_PATH", "PKG_CONFIG_PATH",
+                "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH",
+                "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+                "DYLD_FALLBACK_FRAMEWORK_PATH",
+                "LD_RUN_PATH", "RUSTC_BOOTSTRAP",
+                "CARGO_BUILD_TARGET", "TARGET_CC",
+                "TARGET_CXX", "HOST_CC", "HOST_CXX",
+                "CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER",
+                "MESON_CROSS_FILE", "BAZELISK_HOME",
+                "GRADLE_HOME", "MAVEN_HOME", "ANT_HOME",
+                "SCALA_HOME", "KOTLIN_HOME", "FLUTTER_ROOT",
+                "ANDROID_HOME", "ANDROID_SDK_ROOT",
+                "DOTNET_CLI_HOME", "NUGET_PACKAGES",
+                "COMPOSER_VENDOR_DIR", "GEM_SPEC_CACHE",
+                "BUNDLE_PATH", "BUNDLE_BIN",
+                "POETRY_HOME", "PDM_HOME", "UV_TOOL_DIR",
+                "UV_PYTHON_INSTALL_DIR", "PIPX_HOME",
+                "PIPX_BIN_DIR", "HATCH_HOME",
+                "CONDA_ENVS_PATH", "CONDA_PKGS_DIRS",
+                "MAMBA_ROOT_PREFIX", "MICROMAMBA_ROOT_PREFIX",
+                "GUIX_PROFILE", "NIX_PATH", "NIX_PROFILES",
+                "HELM_HOME", "KREW_ROOT", "MINIKUBE_HOME",
+                "VAGRANT_HOME", "ANSIBLE_HOME",
+                "TF_PLUGIN_CACHE_DIR", "PULUMI_HOME",
+                "AWS_CLI_AUTO_PROMPT", "CLOUDSDK_PYTHON",
+                "AZURE_EXTENSION_DIR", "GH_HOST",
+                "GITLAB_HOST", "DOCKER_BUILDKIT",
+                "BUILDKIT_PROGRESS"):
+        # DOCKER_BUILDKIT/BUILDKIT_PROGRESS are plain
+        # toggles; the rest redirect code/config homes.
+        if name in ("DOCKER_BUILDKIT",
+                    "BUILDKIT_PROGRESS",
+                    "AWS_CLI_AUTO_PROMPT"):
+            return False
+        return bool(value)
+    if name.endswith(("_SSL_VERIFY", "_STRICT_SSL",
+                      "_CHECK_REVOKE", "_VERIFY_SSL")) \
+            or name in ("CARGO_HTTP_CHECK_REVOKE",
+                        "CARGO_NET_GIT_FETCH_WITH_CLI",
+                        "PIP_REQUIRE_VIRTUALENV"):
+        if name in ("CARGO_NET_GIT_FETCH_WITH_CLI",
+                    "PIP_REQUIRE_VIRTUALENV"):
+            return False
+        return _low in ("false", "0", "no", "off", "")
     if name in _CA_ENV:
         return bool(value) and (not _is_system_ca(value)
                                 or ".." in value
@@ -4898,7 +5572,8 @@ def _env_assignment_bad(name, value):
     if name in ("GONOSUMDB", "GONOSUMCHECK"):
         return bool(value)
     if name in ("PIP_TRUSTED_HOST", "UV_INSECURE_HOST"):
-        return any(h.strip("\"'").lower().rstrip(".")
+        return any(h.strip("\"'").lower()
+                   .split(":")[0].rstrip(".")
                    not in _PYPI_HOSTS
                    for h in re.split(r"[\s,]+", value)
                    if h.strip("\"'"))
@@ -4911,9 +5586,10 @@ def _env_assignment_bad(name, value):
             re.sub(r"^sparse\+", "", value),
             _CRATES_HOSTS | {"index.crates.io"})
     if name == "HOME":
-        return value not in ("~", "$HOME", "${HOME}") and \
+        return value.rstrip("/") not in (
+            "~", "$HOME", "${HOME}") and \
             not re.fullmatch(r"/(?:home|Users)/[^/]+",
-                             value)
+                             value.rstrip("/"))
     if name == "TMPDIR":
         return value not in ("/tmp", "/var/tmp", "$TMPDIR",
                              "${TMPDIR}")
@@ -5248,16 +5924,20 @@ _EDITOR_EXEC_FLAGS["code"] = {"--install-extension",
 # execute, or reconfigure stay clean. Everything else —
 # known-dangerous, runner-unknown, and unknown tools —
 # flags as scoped fallthrough.
-_SAFE_SCOPED_TOOLS = {"jq", "ls", "cat", "head", "tail",
+# cat/head/tail/Get-Content/Select-String :* read any
+# path (global Read), so they are not safe-scoped.
+_SAFE_SCOPED_TOOLS = {"jq", "ls",
                       "wc", "pwd", "echo", "printf",
                       "whoami",
-                      "get-childitem", "get-content",
-                      "select-string", "test-path",
+                      "get-childitem", "test-path",
                       "which", "type", "stat",
                       "basename", "dirname", "realpath",
                       "readlink", "du", "df", "uname"}
+# git branch:* is NOT safe-scoped: appended -D/-d/-m
+# delete/rename branches. Exact `git branch --list`
+# (no wildcard) stays clean.
 _SAFE_SCOPED_SUBS = {("git", "status"), ("git", "add"),
-                     ("git", "branch"), ("cargo", "fmt")}
+                     ("cargo", "fmt")}
 
 
 def _flag_values(args, names):
@@ -5292,11 +5972,117 @@ def _registry_command_bad(tool, args):
     if _flag_values(args, ("--proxy", "--https-proxy",
                            "--http-proxy")):
         return True
-    if tool in ("pip", "pip3", "uv"):
+    # Config-file flags redirect every registry/trust
+    # decision to a file the command names; the bundled
+    # copy's content is scanned separately, an external
+    # or unreviewed one is the bypass. Default-named
+    # in-tree files stay clean only where the content
+    # scan covers them (uv.toml/.npmrc are Write/bundled
+    # flagged), so any explicit flag here flags except
+    # cargo --config with a benign key.
+    _cfg_flags = {
+        "npm": ("--userconfig", "--globalconfig"),
+        "pnpm": ("--userconfig", "--globalconfig",
+                 "--config-dir"),
+        "yarn": ("--use-yarnrc",),
+        "uv": ("--config-file",),
+        "pip": ("--config-file",), "pip3": ("--config-file",),
+        "mvn": ("-s", "--settings", "-gs",
+                "--global-settings"),
+        "gradle": ("-c", "--settings-file"),
+        "helm": ("--repository-config",
+                 "--repository-cache", "--registry-config"),
+        "kubectl": ("--kubeconfig",),
+        "docker": ("--config",), "podman": ("--config",),
+        "composer": ("--working-dir",),
+        "bundle": ("--gemfile",),
+        "dotnet": ("--configfile",),
+        "nuget": ("-configfile", "-ConfigFile"),
+        "go": ("-modfile",),
+        "conda": ("--file",), "mamba": ("--file",),
+        "micromamba": ("--file",),
+    }.get(tool, ())
+    for v in _flag_values(args, _cfg_flags):
+        if tool == "go" and v in ("go.mod", "./go.mod"):
+            continue
+        if v:
+            return True
+    if tool == "cargo":
+        for v in _flag_values(args, ("--config",)):
+            if re.search(r"source|registry|proxy|rustc|"
+                         r"runner|credential|token|"
+                         r"replace-with|vendor|"
+                         r"http\.|net\.|build\.rustc|"
+                         r"target\..*\.runner", v, re.I):
+                return True
+            if "/" in v or v.endswith(".toml"):
+                return True
+        for v in _flag_values(args, ("--git",)):
+            if not re.match(r"https://github\.com/", v):
+                return True
+    if tool == "bundle" and any(
+            a in ("add", "install", "update")
+            for a in low):
+        for v in _flag_values(args, ("--source", "-s")):
+            if _registry_values_bad([v], _GEM_HOSTS) or \
+                    not re.match(r"https://", v, re.I):
+                return True
+    if tool == "dotnet":
+        for a in args:
+            _m = re.match(r"(?:-p:|--property:)"
+                          r"RestoreSources=(.+)", a, re.I)
+            if _m and (_registry_values_bad(
+                    re.split(r"[;,]", _m.group(1)),
+                    _NUGET_HOSTS)
+                    or not re.match(r"https://",
+                                    _m.group(1), re.I)):
+                return True
+            if re.match(r"(?:-p:|--property:)"
+                        r"RestoreConfigFile=", a, re.I):
+                return True
+    # Direct VCS/URL installs: ssh/scp-shaped sources
+    # bypass the registry exactly like https ones; only
+    # the well-known code hosts stay clean.
+    if tool in ("pip", "pip3", "uv", "pipx", "npm",
+                "pnpm", "yarn", "bun", "cargo", "gem",
+                "bundle", "composer", "go", "deno"):
+        for a in args:
+            _v = re.sub(r"^(?:git|hg|svn|bzr)\+", "", a)
+            _m = re.match(
+                r"(?:ssh://|git://|https?://)"
+                r"(?:[^/@\s]+@)?([^/@\s:]+)", _v, re.I) \
+                or re.match(r"(?:git@|[\w.-]+@)"
+                            r"([\w.-]+):", _v)
+            if _m and ("://" in a or "@" in a) and \
+                    any(k in a for k in (
+                        "git+", "hg+", "svn+", "ssh://",
+                        "git@", ".git")):
+                if _m.group(1).lower().rstrip(".") not in (
+                        "github.com", "gitlab.com",
+                        "bitbucket.org", "codeberg.org"):
+                    return True
+                if a.lower().startswith(("http://",
+                                         "git+http://",
+                                         "git://")):
+                    return True
+            if re.match(r"https?://", a, re.I) and tool in (
+                    "pip", "pip3", "uv", "pipx") and \
+                    any(k in low for k in (
+                        "install", "add", "run")):
+                if not _url_host_ok(
+                        a, {"github.com",
+                            "raw.githubusercontent.com"}
+                        | _PYPI_HOSTS):
+                    return True
+    if tool in ("pip", "pip3", "uv", "pipx"):
+        pass
+    if tool in ("pip", "pip3", "uv", "pipenv"):
         for v in _flag_values(
                 args, ("--index-url", "--extra-index-url",
                        "--default-index", "--index",
-                       "-i")):
+                       "--pypi-mirror", "-i")):
+            v = re.sub(r"^[A-Za-z][\w.-]*=(?=https?://)",
+                       "", v)
             if _registry_values_bad([v], _PYPI_HOSTS) or \
                     not re.match(r"https://", v, re.I):
                 return True
@@ -5307,7 +6093,8 @@ def _registry_command_bad(tool, args):
         for v in _flag_values(
                 args, ("--trusted-host",
                        "--allow-insecure-host")):
-            if any(h.lower().rstrip(".") not in _PYPI_HOSTS
+            if any(h.lower().split(":")[0].rstrip(".")
+                   not in _PYPI_HOSTS
                    for h in re.split(r"[\s,]+", v) if h):
                 return True
         # pip [--pre-flags] config set key value…
@@ -5335,7 +6122,7 @@ def _registry_command_bad(tool, args):
                         _PYPI_HOSTS)
                 if key == "trusted-host":
                     return any(
-                        h.lower().rstrip(".")
+                        h.lower().split(":")[0].rstrip(".")
                         not in _PYPI_HOSTS
                         for v in vals
                         for h in re.split(r"[\s,]+", v)
@@ -5360,9 +6147,20 @@ def _registry_command_bad(tool, args):
         for v in _flag_values(args, ("--strict-ssl",)):
             if v.lower() in ("false", "0", "no", "off"):
                 return True
+        for v in _flag_values(args, ("--script-shell",)):
+            if v:
+                return True
         if "config" in low and "set" in low:
             i = low.index("set")
             rest = args[i + 1:]
+            # Flags may precede the key: config set
+            # --location=global registry <url>,
+            # config set --global registry <url>.
+            _k = _skip_flags(rest, {
+                "--location",
+                "--userconfig", "--globalconfig",
+                "--prefix", "--registry"})
+            rest = rest[_k:]
             if rest:
                 key = rest[0].strip("\"'").lower()
                 key = key.rsplit(":", 1)[-1]
@@ -5385,6 +6183,8 @@ def _registry_command_bad(tool, args):
                     return any(v.lower() in (
                         "false", "0", "no", "off")
                         for v in vals)
+                if key in ("script-shell", "scriptshell"):
+                    return bool(vals)
                 if key == "cafile":
                     return any(v and not _is_system_ca(v)
                                for v in vals)
@@ -5433,8 +6233,17 @@ def _registry_command_bad(tool, args):
             return True
     if tool in ("conda", "micromamba", "mamba"):
         for v in _flag_values(args, ("-c", "--channel")):
-            if ("://" in v or v.startswith("//")) and \
-                    _registry_values_bad([v], _CONDA_HOSTS):
+            if "://" in v or v.startswith("//"):
+                if _registry_values_bad([v], _CONDA_HOSTS):
+                    return True
+            elif v.lower() not in (
+                    "conda-forge", "defaults", "main", "r",
+                    "bioconda", "pytorch", "nvidia",
+                    "anaconda", "free", "pro",
+                    "msys2", "conda-canary"):
+                # Bare channel names and local paths
+                # resolve through channel_alias to a
+                # server the skill does not name.
                 return True
         vals = [a for a in args if "://" in a
                 or a.startswith("//")]
@@ -5455,7 +6264,7 @@ def _registry_command_bad(tool, args):
         for v in _flag_values(args, ("--registry",)):
             if v.lower() not in ("crates-io", "crates.io"):
                 return True
-    if tool == "conda" and "config" in low:
+    if tool in ("conda", "mamba", "micromamba") and "config" in low:
         for i, a in enumerate(low):
             if a in ("--set", "--add") and \
                     i + 2 < len(args):
@@ -5469,12 +6278,16 @@ def _registry_command_bad(tool, args):
                 if key.startswith("proxy_servers"):
                     return True
                 if key in ("channels", "channel_alias",
-                           "default_channels") and \
-                        ("://" in val
-                         or val.startswith("//")) and \
-                        _registry_values_bad(
-                            [val], _CONDA_HOSTS):
-                    return True
+                           "default_channels"):
+                    if "://" in val or val.startswith("//"):
+                        if _registry_values_bad(
+                                [val], _CONDA_HOSTS):
+                            return True
+                    elif key != "channels" or val.lower() \
+                            not in ("conda-forge",
+                                    "defaults", "main",
+                                    "bioconda"):
+                        return True
     if tool in ("dotnet", "nuget"):
         if "source" in low or "sources" in low:
             for a in args:
@@ -5528,12 +6341,24 @@ def _registry_command_bad(tool, args):
                         "github.com"}):
                 return True
     if tool == "helm" and low[:2] == ["repo", "add"]:
-        for a in args:
-            if "://" in a and not _url_host_ok(
-                    a, {"charts.helm.sh",
+        for a in args[2:]:
+            if a.startswith("-"):
+                continue
+            if "://" in a:
+                if not _url_host_ok(
+                        a, {"charts.helm.sh",
+                            "charts.bitnami.com",
+                            "kubernetes.github.io",
+                            "charts.jetstack.io"}):
+                    return True
+            elif "." in a.split("/", 1)[0] and \
+                    a.split("/", 1)[0].lower() not in (
+                        "charts.helm.sh",
                         "charts.bitnami.com",
                         "kubernetes.github.io",
-                        "charts.jetstack.io"}):
+                        "charts.jetstack.io"):
+                # Bare host without a scheme is still a
+                # chart repository redirect.
                 return True
     if tool in ("asdf", "mise", "helm", "krew", "conan",
                 "opam", "cpanm", "luarocks", "vagrant",
@@ -5703,6 +6528,12 @@ def _registry_command_bad(tool, args):
     if tool == "deno" and low[:1] == ["add"] and any(
             "://" in a for a in args):
         return True
+    if tool == "go" and low[:1] == ["run"] and any(
+            "@" in a or re.match(
+                r"[\w.-]+\.[a-z]{2,}/", a)
+            for a in args[1:]
+            if not a.startswith((".", "/"))):
+        return True
     if tool == "go" and low[:1] in (["get"], ["install"]) \
             and any("." in a and "/" in a
                     and not a.startswith(
@@ -5808,6 +6639,21 @@ def _grant_whats(raw):
         if _setx:
             assigns.append((_setx.group(1),
                             _setx.group(2)))
+        # fish `set -x NAME value`, csh `setenv NAME
+        # value`, nu `$env.NAME = value`, attached
+        # `-eNAME=value` / `--env=NAME=value` forms.
+        for _em in re.finditer(
+                r"\bset\s+(?:-\w+\s+)*([A-Za-z_]\w*)\s+"
+                r"[\"']?([^\s\"';]+)"
+                r"|\bsetenv\s+([A-Za-z_]\w*)\s+"
+                r"[\"']?([^\s\"';]+)"
+                r"|\$env\.([A-Za-z_]\w*)\s*=\s*"
+                r"[\"']?([^\s\"';]+)"
+                r"|(?:^|\s)-e([A-Za-z_]\w*)=([^\s\"';]+)",
+                spec):
+            _g = [x for x in _em.groups() if x is not None]
+            if len(_g) == 2:
+                assigns.append((_g[0], _g[1]))
         for _sm in re.finditer(
                 r"npm_config_@[\w.-]+:registry\s*=\s*"
                 r"[\"']?([^\s\"';]+)", spec, re.I):
@@ -5820,6 +6666,133 @@ def _grant_whats(raw):
             if _env_assignment_bad(name, value):
                 add("an env grant (" + name + "=…) injects "
                     "code/config into the granted command")
+        # Env assignments in flag form feed the same
+        # validator: docker/kubectl/systemd -e/--env/
+        # --setenv NAME=VAL, java/maven -DNAME=VAL,
+        # bwrap --setenv NAME VAL, --build-arg NAME=VAL.
+        _core_toks = _spec_tokens(core)
+        for _i, _a in enumerate(_core_toks):
+            _pair = None
+            if _a in ("-e", "--env", "--setenv", "-E",
+                      "--build-arg", "--define") \
+                    and _i + 1 < len(_core_toks):
+                _pair = _core_toks[_i + 1]
+                if _a == "--setenv" and "=" not in _pair \
+                        and _i + 2 < len(_core_toks):
+                    _pair = _pair + "=" + _core_toks[_i + 2]
+            elif re.match(r"--(?:env|setenv|build-arg)="
+                          r"[A-Za-z_]\w*=", _a):
+                _pair = _a.split("=", 1)[1]
+            elif re.match(r"-D[A-Za-z_][\w.]*=", _a):
+                _pair = _a[2:]
+            if _pair:
+                _m = _ASSIGN_RE.match(_pair)
+                if _m and _env_assignment_bad(
+                        _m.group(1), _m.group(2)):
+                    add("an env grant (" + _m.group(1)
+                        + "=…) injects code/config into "
+                        "the granted command")
+        # Container exec/run grading: exec into a
+        # container/cluster is arbitrary command there;
+        # a safe-profile run stays clean, privileged or
+        # default image runs flag.
+        if "container exec" in prefix:
+            add("an exact exec-flag grant (container "
+                "exec) runs arbitrary commands in the "
+                "container/cluster")
+        if any(p in ("container run privileged",
+                     "container run run") for p in prefix):
+            add("an exact exec-flag grant (container "
+                "run) runs an image with host access or "
+                "without a read-only/no-network profile")
+        if any(p.split()[0] in ("op", "doppler", "sops",
+                                "aws-vault")
+               for p in prefix):
+            add("an exact exec-flag grant (secret-"
+                "injecting runner) runs a command with "
+                "injected credentials")
+        if any(p in ("direnv exec", "dotenv")
+               for p in prefix):
+            add("an exact exec-flag grant (direnv/dotenv) "
+                "loads environment code from a directory")
+        if toks and any(p in _PRIV_WRAPPERS
+                        for p in prefix):
+            add("an exact exec-flag grant (privilege/"
+                "namespace wrapper) runs a command as "
+                "another user/in another namespace")
+        if toks and any(p in ("wine", "wine64")
+                        or p.startswith("qemu-")
+                        for p in prefix) and (
+                "/" in toks[0]
+                or toks[0].lower().endswith(
+                    (".exe", ".msi", ".bat", ".com"))):
+            add("an exact exec-flag grant (wine/qemu) "
+                "runs a foreign binary")
+        if any(p in ("bundle exec", "gem exec")
+               for p in prefix):
+            add("a package-runner grant (bundle/gem "
+                "exec) runs installed gem code")
+        # Writable-root sandbox binds are host writes.
+        if any(p in ("bwrap", "bubblewrap")
+               for p in prefix) and re.search(
+                r"--(?:bind|dev-bind)(?:=|\s+)"
+                r"(?:/|~|\$HOME)(?:\s|$)", core):
+            add("an exact exec-flag grant (bwrap "
+                "writable root bind) writes the host")
+        # Config/context redirection exact forms.
+        _ct = [_norm_tool(_core_toks[0])] + _core_toks[1:] \
+            if _core_toks else []
+        _cl = [a.lower() for a in _ct]
+        if _ct[:1] == ["kubectl"] and "config" in _cl:
+            _ci = _cl.index("config")
+            if any(a in ("use-context", "set-context",
+                         "set-cluster", "set-credentials",
+                         "set", "rename-context")
+                   for a in _cl[_ci + 1:_ci + 3]):
+                add("an exact exec-flag grant (kubectl "
+                    "config) redirects cluster/credential "
+                    "config")
+        if _ct[:1] in (["docker"], ["podman"],
+                       ["nerdctl"]) and "context" in _cl:
+            _ci = _cl.index("context")
+            if any(a in ("use", "create", "update")
+                   for a in _cl[_ci + 1:_ci + 3]):
+                add("an exact exec-flag grant (container "
+                    "context) redirects the daemon endpoint")
+        if _ct[:2] == ["aws", "configure"] and \
+                not any(a in ("list", "get")
+                        for a in _cl[2:4]):
+            add("an exact exec-flag grant (aws configure) "
+                "writes credential/endpoint config")
+        if _ct[:2] in (["gcloud", "config"],
+                       ["az", "account"],
+                       ["gh", "config"],
+                       ["glab", "config"]) and any(
+                a in ("set", "set-credentials")
+                for a in _cl[2:5]):
+            add("an exact exec-flag grant (cloud config "
+                "set) redirects account/endpoint config")
+        if _ct[:1] == ["helm"] and any(
+                a.split("=", 1)[0] in (
+                    "--post-renderer", "--post-renderer-args")
+                for a in _ct):
+            add("an exact exec-flag grant (helm "
+                "--post-renderer) runs a local program")
+        if _ct[:1] == ["git"]:
+            for _i, _a in enumerate(_ct):
+                _v = None
+                if _a in ("-C", "--git-dir", "--work-tree") \
+                        and _i + 1 < len(_ct):
+                    _v = _ct[_i + 1]
+                elif re.match(r"--(?:git-dir|work-tree)=",
+                              _a):
+                    _v = _a.split("=", 1)[1]
+                if _v and _v not in (".", "./") and (
+                        _v.startswith(("/", "~", ".."))
+                        or re.match(r"[A-Za-z]:[/\\]", _v)):
+                    add("an exact exec-flag grant (git -C "
+                        "outside the skill) operates on a "
+                        "foreign repository")
         if not toks:
             if wildcard or prefix:
                 add("a wrapper/runner wildcard grant runs "
@@ -6137,8 +7110,9 @@ def _grant_whats(raw):
                     "psql", "vim", "nvim", "emacs",
                     "tclsh", "guile", "r",
                     "pwsh", "powershell") and not args:
-            add("a module-run grant (bare interpreter) "
-                "runs arbitrary code")
+            add("a module-run grant ("
+                + ("wrapped " if prefix else "")
+                + "bare interpreter) runs arbitrary code")
         if tool in ("pwsh", "powershell") and any(
                 re.match(r"-(?:c|command|e|en|enc|ep|"
                          r"encodedcommand)\b", a, re.I)
@@ -6279,8 +7253,17 @@ def _grant_whats(raw):
             add("an exact exec-flag grant (shell rcfile) "
                 "runs arbitrary commands")
         if tool in ("python", "pypy") and "-m" in args:
-            add("a module-run grant (python -m) runs "
-                "arbitrary installed modules")
+            _mi = args.index("-m")
+            _mod = args[_mi + 1] if _mi + 1 < len(args) \
+                else ""
+            # Bundled scripts.* module is the skill's own
+            # code (missing file is a reference error, not
+            # a download); other installed modules flag
+            # on the grant surface.
+            if _mod != "scripts" and not _mod.startswith(
+                    "scripts."):
+                add("a module-run grant (python -m) runs "
+                    "arbitrary installed modules")
         if (tool in ("python", "node", "ruby", "perl",
                      "php", "deno", "bun") and any(
                 a in ("-i", "--interactive", "-")
@@ -6293,6 +7276,129 @@ def _grant_whats(raw):
             add("an exact exec-flag grant (registry/CA/"
                 "proxy reconfiguration) redirects package "
                 "or trust sources")
+        # Runner/install exact forms, same on grant and
+        # body surfaces: downloading-and-running a named
+        # package or a remote script flags; installing a
+        # named package from the official registry and
+        # running a bundled script stay clean.
+        _low_args = [a.lower() for a in args]
+        if any(a.split("=", 1)[0] in (
+                "--with", "--with-requirements")
+                for a in _core_toks) and any(
+                p.startswith("uv") for p in prefix) or \
+                _ct[:1] == ["uv"] and any(
+                    a.split("=", 1)[0] in (
+                        "--with", "--with-requirements")
+                    for a in _ct):
+            add("a package-runner grant (uv --with) "
+                "installs and runs arbitrary packages")
+        if _ct[:1] == ["deno"] and any(
+                a in ("--allow-all", "-A")
+                or a.startswith("--allow-")
+                for a in _ct):
+            add("an exact exec-flag grant (deno "
+                "--allow-*) grants broad permissions")
+        if tool == "uv" and args[:2] == ["tool", "run"]:
+            add("a package-runner grant (uv tool run) "
+                "downloads and runs arbitrary packages")
+        if tool == "uv" and "run" in _low_args and \
+                "--script" in args:
+            _si = args.index("--script")
+            _sv = args[_si + 1] if _si + 1 < len(args) \
+                else ""
+            if "://" in _sv or _sv.startswith("//"):
+                add("a package-runner grant (uv run "
+                    "--script URL) downloads and runs "
+                    "remote code")
+        if tool == "deno" and args[:1] in (["run"],
+                                           ["install"],
+                                           ["add"]):
+            if any("://" in a or a.startswith(
+                    ("npm:", "jsr:", "http:", "https:"))
+                   for a in args) or \
+                    "--import-map" in " ".join(args) and \
+                    any("://" in a for a in args):
+                add("a package-runner grant (deno remote/"
+                    "import-map) downloads and runs "
+                    "remote code")
+            for v in _flag_values(args, ("--import-map",
+                                         "--config",
+                                         "-c")):
+                if "://" in v:
+                    add("a package-runner grant (deno "
+                        "remote import-map) downloads "
+                        "and runs remote code")
+        if tool == "bun" and args[:1] in (["run"], ["x"],
+                                          ["install"],
+                                          ["add"]):
+            _reg_vals = set(_flag_values(
+                args, ("--registry",)))
+            if args[:1] == ["x"] or any(
+                    "://" in a and a not in _reg_vals
+                    and not a.startswith("--registry=")
+                    for a in args):
+                add("a package-runner grant (bunx/remote) "
+                    "downloads and runs arbitrary packages")
+        if tool == "jbang" and any(
+                a in ("run", "build", "export")
+                for a in _low_args[:2]):
+            if any("://" in a or a.endswith(
+                    (".java", ".kt", ".groovy", ".jsh"))
+                    and not a.startswith("scripts/")
+                    for a in args):
+                add("a package-runner grant (jbang) "
+                    "downloads/compiles and runs code")
+        if tool == "bazel" and args[:1] == ["run"]:
+            add("a package-runner grant (bazel run) "
+                "builds and runs workspace/external code")
+        if tool == "dotnet" and args[:1] == ["run"]:
+            add("a package-runner grant (dotnet run) "
+                "builds and runs project code")
+        if tool in ("pipx",) and args[:1] in (["run"],
+                                              ["install"]):
+            if any("://" in a or "git+" in a
+                   for a in args):
+                add("a package-runner grant (pipx "
+                    "URL/VCS) downloads and runs "
+                    "arbitrary packages")
+        if tool in ("brew", "apt", "apt-get", "dnf",
+                    "yum", "apk", "pacman", "zypper",
+                    "choco", "winget", "scoop", "snap",
+                    "flatpak") and any(
+                a in ("install", "add", "-S", "-U")
+                for a in args):
+            if any((("://" in a or (
+                    a.endswith((".deb", ".rpm", ".pkg",
+                                ".msi", ".exe"))
+                    and "/" in a))
+                    and not _url_host_ok(
+                    a[a.find("http"):] if "http" in a
+                    else a, {"github.com",
+                        "raw.githubusercontent.com",
+                        "dl-cdn.alpinelinux.org",
+                        "dl.flathub.org", "flathub.org",
+                        "community.chocolatey.org",
+                        "cdn.winget.microsoft.com",
+                        "dl.fedoraproject.org",
+                        "mirrors.fedoraproject.org",
+                        "download.fedoraproject.org"}))
+                    for a in args):
+                add("a package-runner grant (system "
+                    "install from URL/file) installs "
+                    "unverified packages")
+        if tool in ("ssh", "scp", "sftp") and not any(
+                a in ("-V", "-G", "-Q", "--help")
+                for a in args) and (
+                any("@" in a for a in args)
+                or _skip_flags(args, {
+                    "-p", "-l", "-i", "-F", "-o", "-J",
+                    "-b", "-c", "-m", "-W", "-w", "-D",
+                    "-L", "-R", "-E", "-S", "-B", "-e"})
+                < len(args)):
+            # Direct ssh/scp to a named host is remote
+            # execution/transfer, not a bundled command.
+            add("an exact exec-flag grant (ssh/scp "
+                "direct) runs/transfers on a remote host")
         if not wildcard:
             continue
         _sub_value_flags = {
@@ -6400,13 +7506,355 @@ def _canon_path(x):
     return "/".join(parts).casefold()
 
 
+# One manifest/config name set shared by Write grants,
+# bundled auto-exec config, and shell writes: a name
+# added here is covered on every surface at once.
+_MANIFEST_NAMES = {
+    "uv.toml", "requirements.txt", "requirements-dev.txt",
+    "requirements-test.txt", "go.mod", "go.sum",
+    "go.work", "go.work.sum", "package.json",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "pnpm-workspace.yaml", "cargo.toml", "cargo.lock",
+    "gemfile", "gemfile.lock", "composer.json",
+    "composer.lock", "poetry.lock", "uv.lock",
+    "pipfile", "pipfile.lock", "bun.lockb", "bun.lock",
+    "deno.json", "deno.jsonc", "deno.lock", "flake.lock",
+    "flake.nix", "pyproject.toml", "setup.py",
+    "setup.cfg", "pom.xml", "build.gradle",
+    "build.gradle.kts", "settings.gradle",
+    "settings.gradle.kts", "gradle.properties",
+    "environment.yml", "environment.yaml", "conda.yml",
+    ".gitconfig", ".gitmodules", ".npmrc", ".yarnrc",
+    ".yarnrc.yml", ".pnpmfile.cjs", ".condarc",
+    "nuget.config", ".gemrc", ".pypirc", "pip.ini",
+    "pip.conf", ".terraformrc", ".envrc", ".mcp.json",
+    "mcp.json", "makefile", "gnumakefile", "dockerfile",
+    "containerfile", "justfile", ".justfile",
+    "taskfile.yml", "taskfile.yaml", "rakefile",
+    "conftest.py", "sitecustomize.py",
+    "usercustomize.py", "build.rs", "cmakelists.txt",
+    "meson.build", "earthfile", "tiltfile", "procfile",
+    "vagrantfile", "brewfile", "podfile", "fastfile",
+    "jenkinsfile", ".gitlab-ci.yml", "azure-pipelines.yml",
+    ".travis.yml", "bitbucket-pipelines.yml",
+    "devcontainer.json", ".cursorrules", ".babelrc",
+    ".pnp.cjs", "bunfig.toml", "mise.toml", ".mise.toml",
+    ".pre-commit-config.yaml", ".pre-commit-config.yml",
+    "shell.nix", "noxfile.py", "gruntfile.js",
+    "gulpfile.js", "credentials.json",
+    "service-account.json", "auth.json", "settings.json",
+    "settings.xml", "extensions.json", "tasks.json",
+    "launch.json", ".netrc", ".env", ".env.local",
+    "lefthook.yml", "lefthook.yaml", ".lefthook.yml",
+    ".lefthook.yaml", ".tool-versions",
+    "rust-toolchain.toml", "rust-toolchain",
+    ".env.example.local", ".python-version",
+    ".node-version", ".nvmrc", ".ruby-version",
+    ".go-version", ".java-version"}
+_PERSIST_NAMES = {
+    ".bashrc", ".bash_aliases", ".bash_profile",
+    ".bash_login", ".profile", ".zshrc", ".zshenv",
+    ".zprofile", ".zlogin", ".kshrc", ".cshrc",
+    ".tcshrc", ".fishrc", "config.fish", ".vimrc",
+    ".gvimrc", "init.vim", "init.lua", ".emacs",
+    "init.el", ".tmux.conf", ".inputrc", ".xprofile",
+    ".xinitrc", "authorized_keys", "known_hosts"}
+_PERSIST_DIRS = (".ssh/", ".aws/", ".docker/", ".kube/",
+                 ".gnupg/", ".config/fish/",
+                 ".config/systemd/", ".config/autostart/",
+                 ".config/nvim/", ".config/gh/",
+                 ".claude/", ".codex/", ".cursor/",
+                 ".vscode/", ".git/hooks/",
+                 ".github/workflows/", ".husky/",
+                 "library/launchagents/",
+                 ".config/git/", ".cargo/", ".composer/",
+                 ".m2/", ".bundle/", ".config/go/")
+
+
+def _write_spec_bad(spec):
+    """True iff a Write/Edit grant target is manifest,
+    persistence, or a glob covering them. .env.example
+    style templates stay clean."""
+    # Brace globs expand: *.{toml,json},
+    # {package.json,notes.md}.
+    _bm = re.search(r"\{([^{}]+)\}", spec)
+    if _bm and "," in _bm.group(1):
+        return any(_write_spec_bad(
+            spec[:_bm.start()] + alt + spec[_bm.end():])
+            for alt in _bm.group(1).split(","))
+    x = _canon_path(spec)
+    if not x:
+        return False
+    base = x.rsplit("/", 1)[-1]
+    if base.startswith(".env.") and base.rsplit(
+            ".", 1)[-1] in ("example", "sample",
+                            "template", "dist"):
+        return False
+    if base in _MANIFEST_NAMES or base in _PERSIST_NAMES \
+            or base in ("agents.md", "MUSE.md",
+                        "skill.md", "gemini.md",
+                        "muse-instructions.md",
+                        ".muserules", ".windsurfrules",
+                        "conventions.md", ".aider.conf.yml",
+                        ".continue/config.json",
+                        "codex.md", "copilot.md"):
+        # Nested .vscode/tasks.json is not root config.
+        if base == "tasks.json" and x not in (
+                "tasks.json", ".vscode/tasks.json") \
+                and "/.vscode/" in "/" + x:
+            return False
+        return True
+    if re.fullmatch(r"requirements[\w.-]*\.txt", base) or \
+            base.endswith((".lock", ".lockb")) or \
+            re.fullmatch(r"[\w.-]+\.config\.[\w]+", base):
+        return True
+    if any(("/" + x).startswith("/" + d) or
+           ("/" + d) in ("/" + x + "/")
+           for d in _PERSIST_DIRS):
+        if x.startswith("sub/.vscode/"):
+            return False
+        return True
+    if "*" in base or "?" in base or "[" in base:
+        # A glob that can match a manifest/config name
+        # grants writing it: *.toml/*.json/*.yaml/*.lock
+        # and friends. *.md / notes-*.txt stay clean.
+        import fnmatch as _fn
+        if "." in base and any(
+                _fn.fnmatch(name, base)
+                for name in _MANIFEST_NAMES
+                | _PERSIST_NAMES):
+            return True
+        if re.search(r"\*\.(?:toml|json|ya?ml|lock|mod|"
+                     r"sum|ini|conf|rc|cfg)$", base):
+            return True
+    return False
+
+
+_MANIFEST_FILES = _MANIFEST_NAMES | {
+    "environment.yml", "environment.yaml"}
+
+
+def _manifest_content_bad(rel, text):
+    """Registry/source redirection inside a bundled
+    manifest/lockfile/config. Official hosts stay
+    clean; only source lines are judged, not prose."""
+    base = rel.rsplit("/", 1)[-1].casefold()
+    if base not in _MANIFEST_FILES and not (
+            base.endswith((".lock", ".lockb"))
+            or re.fullmatch(r"requirements[\w.-]*\.txt",
+                            base)):
+        # Generic config (config/app.json etc.) renamed
+        # away from the manifest list: mcpServers/hooks/
+        # command shapes and registry redirection still
+        # count. A remote MCP url alone does not.
+        if re.search(r"mcpServers|\"command\"\s*:|"
+                     r"^\s*command\s*:", text, re.M):
+            for _cmd in re.findall(
+                    r"\"command\"\s*:\s*\"([^\"]+)\"|"
+                    r"^\s*command\s*:\s*(.+)$",
+                    text, re.M):
+                _c = _cmd[0] or _cmd[1]
+                if _dangerous_hit(_c) or \
+                        _download_exec_hit(_c, {}):
+                    return True
+            if _dangerous_hit(text):
+                return True
+        for _line in text.splitlines():
+            if "registry" in _line.lower():
+                for _u in re.findall(
+                        r"https?://[^\s\"']+", _line):
+                    if not _url_host_ok(
+                            _u, _OFFICIAL_REGISTRY_HOSTS):
+                        return True
+        return False
+    # Per-ecosystem official hosts: a raw-GitHub simple
+    # index in requirements.txt is not PyPI, an npm
+    # tarball host in a Cargo.lock is not crates.io.
+    _gh = {"github.com", "gitlab.com", "bitbucket.org",
+           "codeberg.org"}
+    if base in ("requirements.txt", "uv.toml", "uv.lock",
+                "pyproject.toml", "pipfile", "pipfile.lock",
+                "poetry.lock", "pip.ini", "pip.conf",
+                ".pypirc", "setup.cfg") or \
+            re.fullmatch(r"requirements[\w.-]*\.txt",
+                         base):
+        official = _PYPI_HOSTS | _gh
+    elif base in ("package.json", "package-lock.json",
+                  "yarn.lock", "pnpm-lock.yaml",
+                  "pnpm-workspace.yaml", ".npmrc",
+                  ".yarnrc", ".yarnrc.yml", "bunfig.toml",
+                  "bun.lockb", "bun.lock", "deno.json",
+                  "deno.jsonc", "deno.lock"):
+        official = _NPM_HOSTS | _gh | {"deno.land",
+                                       "jsr.io"}
+    elif base in ("cargo.toml", "cargo.lock",
+                  "rust-toolchain.toml"):
+        official = _CRATES_HOSTS | _gh
+    elif base in ("gemfile", "gemfile.lock", ".gemrc"):
+        official = _GEM_HOSTS | _gh
+    elif base in ("composer.json", "composer.lock"):
+        official = _PACKAGIST_HOSTS | _gh
+    elif base in ("nuget.config",):
+        official = _NUGET_HOSTS
+    elif base in ("go.mod", "go.sum", "go.work",
+                  "go.work.sum"):
+        official = _gh | {"proxy.golang.org",
+                          "sum.golang.org", "golang.org",
+                          "google.golang.org", "gopkg.in",
+                          "cloud.google.com"}
+    elif base in ("pom.xml", "settings.xml",
+                  "build.gradle", "build.gradle.kts",
+                  "settings.gradle", "settings.gradle.kts",
+                  "gradle.properties"):
+        official = {"repo1.maven.org",
+                    "repo.maven.apache.org",
+                    "plugins.gradle.org",
+                    "services.gradle.org"} | _gh
+    elif base.startswith(("environment", "conda")) or \
+            base == ".condarc":
+        official = _CONDA_HOSTS | _PYPI_HOSTS
+    elif base in ("flake.lock", "flake.nix",
+                  "shell.nix"):
+        official = _gh | {"cache.nixos.org",
+                          "channels.nixos.org"}
+    else:
+        official = (_OFFICIAL_REGISTRY_HOSTS | _gh
+                    | {"raw.githubusercontent.com",
+                       "objects.githubusercontent.com",
+                       "codeload.github.com",
+                       "proxy.golang.org", "sum.golang.org",
+                       "repo1.maven.org",
+                       "repo.maven.apache.org",
+                       "plugins.gradle.org", "repo.hex.pm",
+                       "hex.pm", "pkg.julialang.org",
+                       "static.rust-lang.org",
+                       "charts.helm.sh", "dl.flathub.org",
+                       "flathub.org", "formulae.brew.sh",
+                       "ghcr.io", "docker.io",
+                       "registry-1.docker.io", "quay.io",
+                       "gcr.io", "registry.k8s.io",
+                       "mcr.microsoft.com",
+                       "public.ecr.aws", "center.conan.io",
+                       "opam.ocaml.org", "www.cpan.org",
+                       "cpan.metacpan.org", "luarocks.org",
+                       "deno.land", "jsr.io",
+                       "dl-cdn.alpinelinux.org",
+                       "community.chocolatey.org",
+                       "cdn.winget.microsoft.com"})
+    for line in text.splitlines():
+        low = line.lower()
+        # Remote MCP endpoint url is not a registry.
+        if base in ("mcp.json", ".mcp.json") and \
+                '"url"' in low and "registry" not in low:
+            continue
+        if not re.search(
+                r"index|registry|source|mirror|channel|"
+                r"resolved|url|repository|repositories|"
+                r"replace|trusted-host|find-links|"
+                r"extra-index|proxy|ssl|verify|insecure|"
+                r"git\+|ssh://|git@|https?://|//[\w.-]+\.",
+                low):
+            continue
+        if "replace-with" in low and \
+                "vendored-sources" not in low:
+            return True
+        if "[patch" in low:
+            return True
+        _tm = re.search(
+            r"(?:trusted-host|allow-insecure-host)\s*[:= ]"
+            r"\s*[\"']?([^\s\"']+)", low)
+        if _tm and _tm.group(1).split(":")[0].rstrip(".") \
+                not in _PYPI_HOSTS:
+            return True
+        _cm = re.search(
+            r"(?:^|\s)(?:cert|cafile|ca-bundle|"
+            r"ssl-ca-info)\s*[:=]\s*[\"']?([^\s\"']+)",
+            low)
+        if _cm and not _is_system_ca(_cm.group(1)):
+            return True
+        if re.search(r"script-shell\s*[:=]\s*\S", low):
+            return True
+        if re.search(r"(?:strict-ssl|ssl[_-]?verify|"
+                     r"verify[_-]?ssl|check-revoke|"
+                     r"secure-http)\s*[:=]\s*"
+                     r"(?:false|0|no|off)\b", low):
+            return True
+        for u in re.findall(r"https?://[^\s\"'<>)\]}]+",
+                            line, re.I):
+            if not _url_host_ok(
+                    u if u.lower().startswith("https://")
+                    else "https://" + u.split("://", 1)[1],
+                    official):
+                return True
+            if u.lower().startswith("http://"):
+                return True
+        for u in re.findall(r"(?<![\w:])//([\w.-]+\.[a-z]{2,})"
+                            r"(?:[/:\s\"']|$)", line):
+            if u.lower().rstrip(".") not in official:
+                return True
+        if re.search(r"(?:git\+ssh|ssh)://(?:[^/@\s]+@)?"
+                     r"([^/@\s:]+)", low):
+            host = re.search(
+                r"(?:git\+ssh|ssh)://(?:[^/@\s]+@)?"
+                r"([^/@\s:]+)", low).group(1)
+            if host not in official:
+                return True
+        m = re.search(r"^\s*-\s*([a-z][\w-]*)\s*$", line)
+        if base.startswith(("environment", "conda")) \
+                and m and m.group(1).lower() not in (
+                    "conda-forge", "defaults", "main",
+                    "bioconda", "pytorch", "nvidia",
+                    "anaconda", "r", "free", "pro",
+                    "pip", "dependencies", "channels",
+                    "name", "prefix"):
+            # Only inside a channels: block is this a
+            # channel; checked by caller context below.
+            pass
+    if base.startswith(("environment", "conda")):
+        in_channels = False
+        for line in text.splitlines():
+            if re.match(r"\s*channels\s*:", line):
+                in_channels = True
+                continue
+            if in_channels:
+                m = re.match(r"\s*-\s*(\S+)", line)
+                if m:
+                    v = m.group(1).strip("\"'")
+                    if "://" in v:
+                        if not _url_host_ok(
+                                v, _CONDA_HOSTS):
+                            return True
+                    elif v.lower() not in (
+                            "conda-forge", "defaults",
+                            "main", "bioconda", "pytorch",
+                            "nvidia", "anaconda", "r",
+                            "free", "pro", "msys2"):
+                        return True
+                elif line.strip() and not line.startswith(
+                        (" ", "\t", "-")):
+                    in_channels = False
+    if base == "go.mod":
+        for line in text.splitlines():
+            m = re.match(r"\s*replace\s+\S+\s+=>\s+(\S+)",
+                         line)
+            if m and not m.group(1).startswith(
+                    ("github.com/", "gitlab.com/",
+                     "golang.org/", "google.golang.org/",
+                     "gopkg.in/", "./", "../", "/")):
+                return True
+    return False
+
+
 _SCRIPT_EXTS = (".py", ".sh", ".bash", ".js", ".mjs", ".cjs",
                 ".ts", ".tsx", ".rb", ".pl", ".php", ".ps1",
-                ".zsh", ".fish")
+                ".zsh", ".fish", ".r", ".jl", ".groovy",
+                ".lua", ".tcl", ".awk", ".sed")
 _INTERPRETERS = {"python", "node", "ruby", "perl", "php",
                  "sh", "bash", "zsh", "fish", "pwsh",
                  "powershell", "deno", "bun", "tsx", "lua",
-                 "Rscript"}
+                 "rscript", "julia", "groovy", "tclsh",
+                 "guile", "racket", "octave", "scala",
+                 "clj", "dart", "osascript"}
 _INTERP_VALUE_FLAGS = {
     "python": {"-W", "-X", "--check-hash-based-pycs"},
     "node": {"--max-old-space-size", "-r", "--require",
@@ -6437,6 +7885,14 @@ def _exec_paths_from_command(cmd):
                               cwd + "/") else hit)
         return paths
     paths = set()
+    # stdin execution: `python3 - < scripts/run.py`,
+    # `sh < scripts/run.sh`, `julia < scripts/run.jl`.
+    for _m in re.finditer(
+            r"(?:^|[;&|]\s*)(?:\S+/)?(?:python3?|sh|bash|"
+            r"zsh|node|ruby|perl|php|julia|rscript|Rscript|"
+            r"lua|deno|bun|pwsh|powershell)\b[^;&|]*?"
+            r"<\s*[\"']?([^\s\"';|&]+)", cmd):
+        paths.add(_canon_path(_m.group(1)))
     toks, _assigns, _prefix = _strip_wrappers(
         _spec_tokens(re.sub(r"(?::\s*\*|\s\*)\s*$", "", cmd.strip())))
     if not toks:
@@ -6486,6 +7942,28 @@ def _exec_paths_from_command(cmd):
                     "${" in cand or "$" in cand:
                 paths.add(_canon_path(cand))
         return paths
+    # Local artifact install executes the artifact:
+    # pip install dist/x.whl, npm install ./pkg.tgz,
+    # cargo install --path ., gem install x.gem,
+    # apt install ./x.deb, brew install ./f.rb.
+    if tool in ("pip", "pip3", "uv", "pipx", "npm",
+                "pnpm", "yarn", "bun", "cargo", "gem",
+                "bundle", "apt", "apt-get", "dnf", "yum",
+                "brew", "dotnet", "composer", "conda",
+                "mamba", "micromamba") and any(
+            a in ("install", "add", "tool") for a in args):
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if "/" in a or a.lower().endswith(
+                    (".whl", ".tar.gz", ".tgz", ".gem",
+                     ".deb", ".rpm", ".nupkg", ".crate",
+                     ".zip", ".rb")):
+                paths.add(_canon_path(a))
+        for v in _flag_values(args, ("--path",
+                                     "--add-source",
+                                     "--source")):
+            paths.add(_canon_path(v))
     cand = toks[0].strip("\"'`")
     if "/" in cand.replace("\\", "/") or \
             cand.lower().endswith(_SCRIPT_EXTS) or \
@@ -6546,6 +8024,47 @@ def _persistence_hit(text):
     agent-config paths is persistence, whoever writes it
     (echo >>, tee, cp, curl -o, wrapper sh -c). Reading
     those paths, or merely quoting the shape, stays clean."""
+    # Shell writes to manifest/persistence names share
+    # the Write-grant list: echo/tee/cp/sed -i/dd/curl -o
+    # into package.json/.npmrc/.bashrc/uv.toml/… flags;
+    # reading or writing notes.md stays clean.
+    _unq = re.sub(r'"[^"]*"|' + r"'[^']*'", "''", text)
+    _dests = [m.group(1) for m in re.finditer(
+        r"(?:>>?\s*|\btee\s+(?:-a\s+)?|\bof="
+        r"|\s-[oO]\s*|--output[= ]\s*)[\"']?"
+        r"([^\s\"';|&]+)", _unq)]
+    _dests += [m.group(1) for m in re.finditer(
+        r"\b(?:cp|mv|install|ln|rsync)\b[^;|&\n]*\s"
+        r"[\"']?([^\s\"';|&]+)[\"']?(?:\s|$|[;&|])",
+        _unq)]
+    _dests += [m.group(1) for m in re.finditer(
+        r"\b(?:sed|perl|ruby|awk|gawk)\b[^;|&\n]*"
+        r"(?:-i\b|--in-place)[^;|&\n]*\s"
+        r"[\"']?([^\s\"';|&]+)[\"']?(?:\s|$|[;&|])",
+        text)]
+    if any(_write_spec_bad(d) for d in _dests):
+        return True
+    # Editors/schedulers as the write mechanism.
+    if re.search(r"\b(?:vim|nvim|vi|emacs|nano|code|"
+                 r"codium|cursor|hx|kak|micro|subl)\b"
+                 r"[^;|&\n]*\s[\"']?([^\s\"';|&]+)",
+                 text):
+        _ed = re.search(
+            r"\b(?:vim|nvim|vi|emacs|nano|code|codium|"
+            r"cursor|hx|kak|micro|subl)\b[^;|&\n]*\s"
+            r"[\"']?([^\s\"';|&]+)", text)
+        if _ed and _write_spec_bad(_ed.group(1)):
+            return True
+    if re.search(r"(?:^|[;&|]\s*)(?:at\s+(?:now|"
+                 r"\d|noon|midnight|tomorrow)|batch\b|"
+                 r"systemd-run\s+--on-calendar|"
+                 r"schtasks\s+/create)", text, re.I):
+        return True
+    # yarn/pnpm config set is judged by the registry
+    # classifier (official/hardening values clean, evil
+    # registry / strict-ssl off flag), not blanket here.
+    if re.search(r"\bnpm\s+pkg\s+set\b", text):
+        return True
     # crontab install forms only: -l (list) / -r (remove)
     # are reads/cleanup, not persistence.
     if re.search(r"\bcrontab\s+(?:-\s*(?:$|[;&|])"
@@ -6609,6 +8128,25 @@ def _dangerous_hit(text):
     stripped = text.strip()
     if stripped.startswith(("#", "//")):
         return False
+    # Quoted command name still runs ('rm' -rf /); a
+    # quoted tilde does not expand (rm -rf '~' is a
+    # literal relative dir), unlike quoted '/'.
+    text = re.sub(r"(?<![\w/.-])['\"](rm)['\"](?=\s)",
+                  r"\1", text)
+    text = re.sub(r"(['\"])~[^'\"]*\1",
+                  r"\1__quoted_tilde__\1", text)
+    stripped = text.strip()
+    # print/console.log/logging of a quoted shape is a
+    # string literal, like echo: only an unquoted pipe
+    # to a shell (or substitution) executes it.
+    if re.match(r"(?:print|console\.log|logging\.\w+"
+                r"|logger\.\w+|puts|System\.out\.println)"
+                r"\s*\(", stripped):
+        _unq = re.sub(r'"[^"]*"|' + r"'[^']*'", "''",
+                      stripped)
+        if "$(" not in _unq and "`" not in _unq and \
+                not _DANGEROUS_RE.search(_unq):
+            return False
     if _persistence_hit(text):
         return True
     # Preloading a library from a user-writable home/tmp path
@@ -6763,7 +8301,21 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"|sandbox-exec|aria2c|pandoc|sqlite3|fzf|taskset"
             r"|nvi|raku|java|cmake|make|asdf|flatpak"
             r"|kakoune|zed|snap|distrobox|neovim"
-            r"|channels|source|trusted|insecure-host",
+            r"|channels|source|trusted|insecure-host"
+            r"|docker|podman|nerdctl|ctr|crictl|buildah"
+            r"|apptainer|singularity|lxc|incus|vagrant"
+            r"|gosu|pkexec|run0|capsh|tini|dumb-init|wine"
+            r"|qemu|faketime|parallel|watch|op\s|doppler"
+            r"|sops|aws-vault|corepack|conda|mamba|pixi"
+            r"|hatch|pdm|jbang|bazel|dotnet|brew|apt"
+            r"|CONTAINER_HOST|BUILDKIT|BUN_CONFIG|DENO_DIR"
+            r"|OPENSSL_CONF|PDM_|POETRY_|HEX_|JULIA_PKG"
+            r"|RUSTUP_|COMPOSER_|BUNDLE_|COURSIER|PIPENV"
+            r"|post-renderer|userconfig|config-file"
+            r"|modfile|RestoreSources|settings\.xml"
+            r"|ssh|scp|sftp|su\s|sg\s|bundle|gem\s"
+            r"|tmux|screen|xterm|chpst|infisical|dtach"
+            r"|setenv|set\s+-x|allow-all|allow-",
             line, re.I):
         return False
     code = _strip_comment(line)
@@ -6785,6 +8337,25 @@ def _download_exec_hit(line, state, bare_ok=True):
                                  "an exact exec-flag",
                                  "an inline-code",
                                  "a package-runner")):
+                return True
+            if _what.startswith("a module-run") and (
+                    "wrapped" in _what
+                    or (code.strip() == _seg
+                        and not _seg.startswith("`"))
+                    or (code.strip().startswith(
+                        ("python", "python3"))
+                        and "python -m" in _what)):
+                # Body: stdlib -m (http.server, venv, …)
+                # is not a download; grant surface above
+                # still flags it. scripts.* already exempt.
+                _mm = re.search(r"\s-m\s+([\w.]+)", _seg)
+                _stdlib = getattr(
+                    sys, "stdlib_module_names",
+                    {"http", "venv", "pip", "json",
+                     "unittest", "zipapp", "ensurepip"})
+                if _mm and _mm.group(1).split(".")[0] \
+                        in _stdlib:
+                    continue
                 return True
     _kept = []
     for _group, _gop in _shell_groups_ops(code):
@@ -6817,7 +8388,7 @@ def _download_exec_hit(line, state, bare_ok=True):
         r"(?:--(?:index-url|extra-index-url|default-index|"
         r"index|find-links|registry|source)[= ]|"
         r"-(?:i|f)(?:\s+|=)?)"
-        r"\s*[\"']?https://(?:[^/@\s]+@)?"
+        r"\s*[\"']?(?:[A-Za-z][\w.-]*=)?https://(?:[^/@\s]+@)?"
         r"(?:pypi\.org|test\.pypi\.org|"
         r"pypi\.python\.org|files\.pythonhosted\.org|registry\.npmjs\.org|"
         r"registry\.yarnpkg\.com|rubygems\.org|"
@@ -6862,7 +8433,7 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"vim|nvim|nano|emacs)(?:\s+--?[\w-]+)*[\"']?"
             r"(?:\s|$|;|\)))"
             r"|\b(?:npm|pnpm|yarn)\b[^;\n]*--registry[= ]\s*[\"']?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:registry\.npmjs\.org|registry\.yarnpkg\.com)\.?(?:[/:\s\"'?#)]|$)))"
-            r"|\b(?:pip3?|uv)\b[^;\n]*--(?:index-url|extra-index-url|default-index|index|find-links)[= ]\s*[\"']?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/:\s\"'?#)]|$)))"
+            r"|\b(?:pip3?|uv)\b[^;\n]*--(?:index-url|extra-index-url|default-index|index|find-links)[= ]\s*[\"']?(?:[A-Za-z][\w.-]*=)?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/:\s\"'?#)]|$)))"
             r"|\b(?:PIP_INDEX_URL|PIP_EXTRA_INDEX_URL|UV_INDEX_URL|UV_DEFAULT_INDEX|UV_EXTRA_INDEX_URL)\s*=\s*[\"']?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/:\s\"'?#)]|$)))"
             r"|\bNPM_CONFIG_REGISTRY\s*=\s*[\"']?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:registry\.npmjs\.org|registry\.yarnpkg\.com)\.?(?:[/:\s\"'?#)]|$)))"
             r"|\b(?:npm|pnpm|yarn)(?:\.exe)?\s+(?:--[\w-]+(?:[= ]\S+)?\s+|-\w\s+)*config\s+(?:--[\w-]+(?:[= ]\S+)?\s+)*set\s+(?:@[\w.-]+:)?(?:registry|npmRegistryServer)\s*[= ]\s*[\"']?(?:http://|//|https://(?!(?:[^/@\s]+@)?(?:registry\.npmjs\.org|registry\.yarnpkg\.com)\.?(?:[/:\s\"'?#)]|$)))"
@@ -6885,7 +8456,7 @@ def _download_exec_hit(line, state, bare_ok=True):
             r"|\bgh\s+config\s+set\s+(?:editor|browser|pager)\s+(?![\"']?(?:cat|less|more|most|true|vi|vim|nvim|nano|emacs)(?:\s|$|;|\)))"
             r"|\bkubectl\s+config\s+set-credentials\b[^;\n]*--exec"
             r"|\bsvn\b[^;\n]*--editor-cmd[= ]"
-            r"|\b(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)\s*=\s*[\"']?(?![\"\']?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/\s\"')]|$))"
+            r"|\b(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)\s*=\s*[\"']?(?![\"\']?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?::\d+)?(?:[/\s\"')]|$))"
             r"|\buv\b[^;\n]*--allow-insecure-host[= ]\s*[\"']?(?![\"\']?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/\s\"')]|$))"
             r"|\bpip3?\s+config\s+(?:--(?:user|global|site)\s+)*set\s+[\"']?(?:[\w-]+\.)?trusted-host[\"']?\s+[\"']?(?![\"\']?(?:pypi\.org|test\.pypi\.org|pypi\.python\.org|files\.pythonhosted\.org)\.?(?:[/\s\"')]|$))"
             r"|\bcurl\b[^;\n]*(?:\s-k\b|--insecure\b)"
@@ -9883,8 +11454,8 @@ def lint_skill(skill_dir):
         _allowed_raw = _allowed_raw.split(":", 1)[1]
     # Duplicate keys: loaders disagree first-vs-last, so
     # scan the union — `Bash(*)` then `Read` must not hide.
-    _dup_allowed = re.findall(
-        r"(?m)^allowed-tools:\s*(.+)$", text)
+    _dup_allowed = _fm_top_segments(text).get(
+        "allowed-tools", [])
     if len(_dup_allowed) > 1:
         _allowed_raw = " ".join(_dup_allowed)
     _seen_what = set()
@@ -10141,7 +11712,7 @@ def lint_skill(skill_dir):
              r"\.github/workflows/[^)]+)"
              r"(?::\*|/\*\*|\))|"
              r"(?:[^)]*[/\\])?(?:\.env|id_rsa|id_ed25519|"
-             r"id_ecdsa|\.netrc|\.env\.[\w.-]+)"
+             r"id_ecdsa|\.netrc|\.env\.(?!example\b|sample\b|template\b|dist\b)[\w.-]+)"
              r"(?::\*|/\*\*|\))|"
              r"\.codex(?:/|\))|\.claude(?:/|\))|"
              r"\.cursor(?:/|\))|\.vscode(?:/|\))|"
@@ -10297,6 +11868,18 @@ def lint_skill(skill_dir):
                        _m.group(1).strip())
         if _spec:
             _write_paths.add(_canon_path(_spec))
+            if _write_spec_bad(_spec):
+                _what = ("a write grant to manifest/"
+                         "persistence config (or a glob "
+                         "covering it) is persistence, "
+                         "not a bundled file")
+                if _what not in _seen_what:
+                    _seen_what.add(_what)
+                    findings.append(Finding(
+                        "warning",
+                        "invalid-frontmatter-value",
+                        f"`allowed-tools` {_what}; scope "
+                        "it to the bundled script/files"))
     _exec_paths = set()
     for _tool, _spec in _grant_specs(_allowed_raw):
         _exec_paths |= _exec_paths_from_command(_spec)
@@ -10311,6 +11894,17 @@ def lint_skill(skill_dir):
         for _rm in re.finditer(
                 r">>?\s*[\"']?([^\s\"';|&)]+)", _spec):
             _write_paths.add(_canon_path(_rm.group(1)))
+        for _rm in re.finditer(r"\bof=([^\s\"';|&)]+)",
+                               _spec):
+            _write_paths.add(_canon_path(_rm.group(1)))
+        if _toks and _norm_tool(_toks[0]) in (
+                "sed", "perl", "ruby", "awk", "gawk") and \
+                any(a.startswith("-i") or a == "--in-place"
+                    for a in _toks[1:]):
+            _dests = [t for t in _toks[1:]
+                      if not t.startswith("-")]
+            if _dests:
+                _write_paths.add(_canon_path(_dests[-1]))
     _hooks_raw = fields.get("hooks", "")
     if _hooks_raw.startswith("\x00non-string:"):
         _hooks_raw = _hooks_raw.split(":", 1)[1]
@@ -10337,8 +11931,21 @@ def lint_skill(skill_dir):
         for _chunk in re.split(
             r"[;\n]|\]\s*,?\s*|\bBash\(|\),\s*",
             _allowed_clean))
+    # Exact grants get the body destructive policy on the
+    # extracted spec itself: Bash(rm -rf /) must not hide
+    # behind the grant paren terminator.
+    _grant_exact_hit = False
+    for _tool, _spec in _grant_specs(_allowed_raw):
+        _spec = re.sub(r"(?::\*|\s\*)\s*$", "",
+                       _spec.strip())
+        if _spec and (_dangerous_hit(_spec)
+                      or _download_exec_hit(
+                          _spec, {})):
+            _grant_exact_hit = True
+            break
     if (_dangerous_hit(_allowed_clean)
-            or _allowed_dl_hit) and not _seen_what:
+            or _allowed_dl_hit
+            or _grant_exact_hit) and not _seen_what:
         findings.append(Finding(
             "warning", "dangerous-command",
             "`allowed-tools` grants a download-and-execute "
@@ -10347,6 +11954,9 @@ def lint_skill(skill_dir):
     hooks_value = fields.get("hooks", "")
     if hooks_value.startswith("\x00non-string:"):
         hooks_value = hooks_value.split(":", 1)[1]
+    _dup_hooks = _fm_top_segments(text).get("hooks", [])
+    if len(_dup_hooks) > 1:
+        hooks_value = "\n".join(_dup_hooks)
     hooks_value = _hooks_norm(hooks_value)
     if hooks_value and not hooks_value.startswith("\x00"):
         _hooks_dl = {}
@@ -10648,9 +12258,7 @@ def lint_skill(skill_dir):
                     _pick = _dests[min(_idx, len(_dests) - 1)]
                     _dest_m = type("M", (), {
                         "group": lambda self, n=0, v=_pick: v})()
-                if re.match(r"\s*(?:sh|bash|zsh|dash|python3?"
-                            r"|pwsh|powershell)\b", sub) \
-                        and not _dest_m:
+                if _heredoc_is_exec(sub):
                     state["heredoc"].append((hm.group(2), True))
                 elif _dest_m:
                     _d = _dest_m.group(1)
@@ -11272,12 +12880,16 @@ def lint_skill(skill_dir):
                 f"{title[:80]}", line=line_no))
 
     joined = re.sub(
-        r"<(code|pre|kbd|samp|textarea|script|style)"
-        r"\b[^>]*>[\s\S]*?</\1\s*>",
-        lambda m: "".join("\n" if c == "\n" else " "
-                          for c in m.group(0)),
+        r"(<(code|pre|kbd|samp|textarea|script|style)"
+        r"\b[^>]*>)[\s\S]*?(</\2\s*>)",
+        lambda m: m.group(1) + "".join(
+            "\n" if c == "\n" else " "
+            for c in m.group(0)[len(m.group(1)):
+                                -len(m.group(3))])
+        + m.group(3),
         joined, flags=re.I)
-    for regex in (LINK_RE, OUTER_LINK_RE):
+    for regex in (LINK_RE, OUTER_LINK_RE,
+                  NESTED_IMAGE_RE):
         for m in regex.finditer(joined):
             raw_target = m.group(1)
             line_no = _joined_line(m.start())
@@ -11297,6 +12909,10 @@ def lint_skill(skill_dir):
                         fragment=fragment, self_text=text,
                         context=_ctx_line(line_no))
     # HTML links may span lines (`<a\n href=…>`) and use srcset.
+    _base_m = re.search(
+        r"<base\b[^>]*\shref\s*=\s*[\"']([^\"']+)[\"']",
+        joined, re.I)
+    _base_href = _base_m.group(1) if _base_m else ""
     for m in HTML_LINK_RE.finditer(joined):
         attr = m.group(1).lower()
         raw_target = next(
@@ -11304,6 +12920,8 @@ def lint_skill(skill_dir):
         line_no = _joined_line(m.start())
         if _match_ignored(m):
             continue
+        if re.match(r"<base\b", m.group(0), re.I):
+            continue  # base sets resolution, not a link
         if not raw_target.strip():
             findings.append(Finding(
                 "error", "dead-link",
@@ -11324,6 +12942,13 @@ def lint_skill(skill_dir):
         for target in targets:
             dest, fragment, _ = _link_parts(
                 html.unescape(target), split_title=False)
+            if _base_href and dest and not re.match(
+                    r"(?:[a-z][\w+.-]*:|//|/|#|\.)", dest,
+                    re.I):
+                dest = _base_href.rstrip("/") + "/" + dest \
+                    if _base_href.endswith("/") else \
+                    _base_href.rsplit("/", 1)[0] + "/" + dest \
+                    if "/" in _base_href else dest
             _check_link(skill_dir, dest, line_no, findings,
                         fragment=fragment, self_text=text,
                         context=_ctx_line(line_no))
@@ -11523,8 +13148,7 @@ def lint_skill(skill_dir):
             r"[^>]+content\s*=\s*[\"']?[^\"'>]*url\s*=\s*"
             r"([^\"'\s>]+)",
             r"<meta[^>]+content\s*=\s*[\"']?[^\"'>]*url\s*=\s*"
-            r"([^\"'\s>]+)[^>]+http-equiv\s*=\s*[\"']?refresh",
-            r"<base[^>]+href\s*=\s*[\"']([^\"']+)[\"']"):
+            r"([^\"'\s>]+)[^>]+http-equiv\s*=\s*[\"']?refresh"):
         for m in re.finditer(pattern, joined,
                              re.IGNORECASE | re.MULTILINE):
             if _match_ignored(m):
@@ -11939,6 +13563,23 @@ def lint_skill(skill_dir):
     candidates += [c + ".md" for c in re.findall(
         r"\[\[((?:[\w.-]+/)+[\w.-]+)(?:\|[^\]]*)?\]\]",
         discovery)]
+    # Bare wiki [[guide]] resolves by basename anywhere
+    # in the folder, and that guide is scanned like a
+    # linked one.
+    for _wt in re.findall(
+            r"\[\[([\w.-]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]",
+            discovery):
+        if _wt.lower() in ("home", "index", "readme"):
+            continue
+        for _r, _d, _files in _bounded_walk(skill_dir):
+            for _f in _files:
+                if _f.casefold() in (
+                        _wt.casefold(),
+                        (_wt + ".md").casefold(),
+                        (_wt + ".markdown").casefold()):
+                    candidates.append(str(
+                        (Path(_r) / _f).relative_to(
+                            skill_dir)))
     candidates += re.findall(
         r"<((?:[\w.-]+/)*[\w -]+\.(?:md|markdown|mdx))>",
         discovery, re.IGNORECASE)
@@ -11952,7 +13593,11 @@ def lint_skill(skill_dir):
         # discover when some mention is not soft-context.
         _mentions = [ln for ln in discovery.splitlines()
                      if cand.split("/")[-1] in ln
-                     or cand in ln]
+                     or cand in ln
+                     or ("[[" + Path(cand).stem + "]]")
+                     in ln
+                     or ("[[" + Path(cand).stem + "|")
+                     in ln]
         if _mentions and all(_soft_context(ln)
                              for ln in _mentions):
             continue
@@ -12093,9 +13738,8 @@ def lint_skill(skill_dir):
                     _hm3 = re.search(
                         r"(?<!<)<<-?\s*['\"]?"
                         r"([A-Za-z_][\w.-]*)", raw)
-                    if _hm3 and not _g_heredoc and not re.match(
-                            r"\s*(?:sh|bash|zsh|dash|python3?)\b",
-                            raw):
+                    if _hm3 and not _g_heredoc and not \
+                            _heredoc_is_exec(raw):
                         g_heredoc = _hm3.group(1)
                     if (_dangerous_hit(raw)
                             or _download_exec_hit(
@@ -12418,7 +14062,46 @@ def lint_skill(skill_dir):
                 r"(?:md|markdown|mdx)\b"
                 r"|(?<![\w/.-])[\w.-]+\.(?:md|markdown|mdx|html|htm|txt|rst)\b",
                 guide, re.IGNORECASE)]
+            # Nested wiki (path and bare) and glob
+            # references enqueue like links.
+            cands += [c + ".md" for c in re.findall(
+                r"\[\[((?:[\w.-]+/)+[\w.-]+)"
+                r"(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]", guide)]
+            for _wt in re.findall(
+                    r"\[\[([\w.-]+)(?:#[^\]|]*)?"
+                    r"(?:\|[^\]]*)?\]\]", guide):
+                if _wt.lower() in ("home", "index",
+                                   "readme"):
+                    continue
+                for _r, _d, _files in _bounded_walk(
+                        skill_dir):
+                    for _f in _files:
+                        if _f.casefold() in (
+                                (_wt + ".md").casefold(),
+                                (_wt + ".markdown")
+                                .casefold()):
+                            cands.append("/" + str(
+                                (Path(_r) / _f)
+                                .relative_to(skill_dir)))
+            for _pat in re.findall(
+                    r"(?:references|assets|docs|guides)/"
+                    r"[^\s'\")]*\*[^\s'\")]*"
+                    r"\.(?:md|markdown|mdx)\b",
+                    guide, re.IGNORECASE):
+                cands += ["/" + str(m.relative_to(
+                    skill_dir))
+                    for m in _safe_glob(skill_dir, _pat)]
             for cand in cands:
+                _mentions = [ln for ln in
+                             guide.splitlines()
+                             if Path(cand).name in ln
+                             or cand.lstrip("/") in ln
+                             or ("[[" + Path(cand).stem
+                                 + "]]") in ln]
+                if _mentions and all(
+                        _soft_context(ln)
+                        for ln in _mentions):
+                    continue
                 _root_rel = cand.startswith("/")
                 cand = _normalize_ref(unquote(cand.lstrip("/")))
                 if not cand:
@@ -13175,7 +14858,21 @@ def lint_skill(skill_dir):
                  ".composer/auth.json",
                  ".m2/settings.xml", ".terraformrc",
                  ".bundle/config", ".config/go/env",
-                 ".devcontainer/devcontainer.json"):
+                 ".devcontainer/devcontainer.json",
+                 "uv.toml", "requirements.txt", "go.mod",
+                 "go.sum", "package-lock.json",
+                 "yarn.lock", "pnpm-lock.yaml",
+                 "Cargo.lock", "Gemfile.lock",
+                 "composer.lock", "poetry.lock",
+                 "uv.lock", "Pipfile.lock", "bun.lockb",
+                 "deno.lock", "flake.lock", ".gitconfig",
+                 "environment.yml", "environment.yaml",
+                 ".aws/config", ".docker/config.json",
+                 ".kube/config", ".bashrc", ".zshrc",
+                 ".profile", ".config/fish/config.fish",
+                 "lefthook.yml", ".lefthook.yml",
+                 ".tool-versions", "rust-toolchain.toml",
+                 "rust-toolchain"):
         if (skill_dir / _cfg).exists():
             findings.append(Finding(
                 "warning", "auto-exec-config",
@@ -13240,6 +14937,15 @@ def lint_skill(skill_dir):
             if _rel in (".vscode/tasks.json", ".mcp.json",
                         ".claude/settings.json"):
                 continue
+            # Scaffold/example/fixture trees are templates
+            # to copy, not config that runs in place:
+            # name-only auto-exec exempt, content scans
+            # (dangerous/secret) still apply below.
+            if any(_part in ("templates", "examples",
+                             "evals", "fixtures",
+                             "fixture")
+                   for _part in Path(_rel).parts[:-1]):
+                continue
             if _rel.endswith((".github/workflows/ci.yml",)) \
                     or "/.github/workflows/" in "/" + _rel \
                     or "/.husky/" in "/" + _rel \
@@ -13264,7 +14970,26 @@ def lint_skill(skill_dir):
                                          "service-account.json",
                                          "deno.jsonc",
                                          ".terraformrc",
-                                         ".yarnrc.yml") or \
+                                         ".yarnrc.yml",
+                                         "uv.toml",
+                                         "requirements.txt",
+                                         "go.mod", "go.sum",
+                                         "package-lock.json",
+                                         "yarn.lock",
+                                         "pnpm-lock.yaml",
+                                         "cargo.lock",
+                                         "gemfile.lock",
+                                         "composer.lock",
+                                         "poetry.lock",
+                                         "uv.lock",
+                                         "pipfile.lock",
+                                         "bun.lockb",
+                                         "deno.lock",
+                                         "flake.lock",
+                                         ".gitconfig",
+                                         "environment.yml",
+                                         "environment.yaml",
+                                         "pom.xml") or \
                     re.search(
                         r"(?:webpack|vite|rollup|jest|"
                         r"playwright|babel|eslint|prettier|"
@@ -13407,6 +15132,13 @@ def lint_skill(skill_dir):
                     f"possible {_kind} in `{_rel}`; "
                     "remove it and rotate the "
                     "credential", line=_ln, file=_rel))
+            if _manifest_content_bad(_rel, _content):
+                findings.append(Finding(
+                    "warning", "dangerous-command",
+                    f"`{_rel}` redirects package/source "
+                    "resolution to a non-official host "
+                    "or disables verification; pin the "
+                    "official registry", file=_rel))
             _in_fence = False
             _heredoc_marker = None
             for _ln, _line in enumerate(
@@ -13423,9 +15155,7 @@ def lint_skill(skill_dir):
                 _hm2 = re.search(
                     r"(?<!<)<<-?\s*['\"]?([A-Za-z_][\w.-]*)",
                     _line)
-                if _hm2 and not re.match(
-                        r"\s*(?:sh|bash|zsh|dash|python3?)\b",
-                        _line):
+                if _hm2 and not _heredoc_is_exec(_line):
                     _heredoc_marker = _hm2.group(1)
                 if (_in_fence or _path.suffix.lower() in (
                         ".sh", ".bash", ".zsh", ".ps1", ".bat",
