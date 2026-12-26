@@ -563,7 +563,7 @@ class P1RegressionTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(ROOT / "triggerkiln.py"), "init",
                  "my-skill", "--dir", tmp, "--force"],
-                capture_output=True, text=True)
+                capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(result.returncode, 2)
             self.assertEqual(victim.read_text(encoding="utf-8"),
                              "IMPORTANT")
@@ -588,7 +588,7 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(ROOT / "triggerkiln.py"), *args],
-            capture_output=True, text=True, cwd=cwd)
+            capture_output=True, text=True, encoding="utf-8", cwd=cwd)
 
     def test_init_then_lint_has_no_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1022,7 +1022,7 @@ class CliTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(ROOT / "triggerkiln.py"),
                  "init", "my-skill", "--dir", str(parent), "--force"],
-                capture_output=True, text=True)
+                capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertFalse((victim / "SKILL.md").exists())
 
@@ -1588,6 +1588,8 @@ class CliTests(unittest.TestCase):
             checked, findings = triggerkiln.smoke_test(folder)
             self.assertIn("script-does-not-compile",
                           checks(findings))
+        if sys.platform in ("win32", "darwin"):
+            return  # non-UTF-8 filenames cannot exist there
         with tempfile.TemporaryDirectory() as tmp:
             folder = make_skill(tmp)
             scripts = folder / "scripts"
@@ -1612,14 +1614,14 @@ class CliTests(unittest.TestCase):
                 "item,amount\napples,2\npears,3\ntotal,6\n")
             bad = subprocess.run(
                 [sys.executable, str(script), str(csv_file)],
-                capture_output=True, text=True)
+                capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(bad.returncode, 1)
             self.assertIn("sum to 5", bad.stdout)
             csv_file.write_text(
                 "item,amount\napples,2\npears,3\ntotal,5\n")
             good = subprocess.run(
                 [sys.executable, str(script), str(csv_file)],
-                capture_output=True, text=True)
+                capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(good.returncode, 0, good.stdout)
 
 
@@ -2264,7 +2266,7 @@ class CliTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(ROOT / "triggerkiln.py"),
              "lint", "examples/broken-skill"],
-            cwd=ROOT, capture_output=True, text=True)
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout.strip(), demo.strip())
 

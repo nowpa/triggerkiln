@@ -12498,7 +12498,7 @@ def lint_skill(skill_dir):
             "node_modules", ".tox", ".cache")]
         for _name in sorted(_files):
             _path = Path(_root) / _name
-            _rel = str(_path.relative_to(skill_dir))
+            _rel = _path.relative_to(skill_dir).as_posix()
             if _rel == "SKILL.md" or not _path.is_file():
                 continue
             _suf = _path.suffix.lower()
@@ -14777,7 +14777,7 @@ def lint_skill(skill_dir):
                 _total_bytes += _path.stat().st_size
             except OSError:
                 pass
-            _rel = str(_path.relative_to(skill_dir))
+            _rel = _path.relative_to(skill_dir).as_posix()
             if _name in (".DS_Store", "Thumbs.db",
                          "desktop.ini") or _name.endswith(
                     (".pyc", ".pyo", ".bak", ".orig", ".swp",
@@ -14932,8 +14932,8 @@ def lint_skill(skill_dir):
             "dist", "build", "target", ".cache", "htmlcov",
             ".next", "coverage", "out")]
         for _name in _files:
-            _rel = str((Path(_root) / _name).relative_to(
-                skill_dir))
+            _rel = (Path(_root) / _name).relative_to(
+                skill_dir).as_posix()
             if _rel in (".vscode/tasks.json", ".mcp.json",
                         ".claude/settings.json"):
                 continue
@@ -15060,7 +15060,7 @@ def lint_skill(skill_dir):
             ".pytest_cache", ".cache")]
         for _name in sorted(_files):
             _path = Path(_root) / _name
-            _rel = str(_path.relative_to(skill_dir))
+            _rel = _path.relative_to(skill_dir).as_posix()
             # Credential files by name ship the secret
             # whatever their content shape.
             _lower = _name.lower()
@@ -15355,7 +15355,22 @@ def smoke_test(skill_dir):
         try:
             # bytes input honours the source encoding cookie.
             with open(script, "rb") as fh:
-                compile(fh.read(2_000_001), str(script), "exec")
+                _src = fh.read(2_000_001)
+            # Pathological nesting (x=1+1+1+... x100k) raises
+            # RecursionError on some Python versions and
+            # compiles on others; grade it the same everywhere
+            # with an iterative AST-depth cap.
+            _tree = ast.parse(_src, str(script))
+            _stack = [(_tree, 0)]
+            while _stack:
+                _node, _depth = _stack.pop()
+                if _depth > 500:
+                    raise RecursionError(
+                        "source nested over 500 levels deep")
+                _stack.extend(
+                    (_child, _depth + 1)
+                    for _child in ast.iter_child_nodes(_node))
+            compile(_tree, str(script), "exec")
             checked += 1
         except SyntaxError as exc:
             findings.append(Finding(
@@ -15417,6 +15432,13 @@ def cmd_init(args):
         if part in (target.anchor, "", "."):
             continue
         ancestor = ancestor / part
+        # macOS system aliases (/var -> /private/var, /tmp,
+        # /etc) are how every temp dir is spelled there, not
+        # a user redirect; refusing them breaks init outright.
+        if str(ancestor) in ("/var", "/tmp", "/etc") and \
+                ancestor.resolve() == \
+                Path("/private" + str(ancestor)):
+            continue
         if ancestor.is_symlink():
             print(f"error: {ancestor} is a symlink; refusing "
                   "to write through it", file=sys.stderr)

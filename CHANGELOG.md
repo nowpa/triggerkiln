@@ -51,6 +51,13 @@
 - Competitor star counts checked 2026-12-26 and
   re-checked on release day.
 
+- Windows/macOS/Python 3.9 CI fixes: nested auto-exec
+  and manifest paths compare as POSIX on Windows,
+  `init` accepts the macOS `/var`/`/tmp`/`/etc` system
+  aliases, and pathological script nesting is graded
+  the same on every Python version. macOS CI is pinned
+  to `macos-26-intel` and required by branch protection.
+
 - Tests: 105.
 
 ## 0.2.5 — 2026-12-25
