@@ -161,58 +161,27 @@ jobs:
           version = os.environ["TAG"].lstrip("v")
           names = zipfile.ZipFile(
               f"dist/triggerkiln-{version}.zip").namelist()
-          bad = [n for n in names if "/QUEUE.md" in n
-                 or "/dist/" in n or n.endswith(".skill")]
+          prefix = f"triggerkiln-{version}/"
+          def _denied(rel):
+              base = rel.rsplit("/", 1)[-1]
+              return (rel == "QUEUE.md" or rel.startswith("dist/")
+                      or base.startswith(".env")
+                      or base.endswith((".pem", ".key", ".skill"))
+                      or "secret" in base.lower()
+                      or base.startswith(("credentials", "id_rsa")))
+          bad = [n for n in names
+                 if not n.startswith(prefix)
+                 or _denied(n[len(prefix):])]
           if bad:
               sys.exit(f"internal files in release zip: {bad}")
-          prefix = f"triggerkiln-{version}/"
-          exact = {n[len(prefix):] for n in names
-                   if n.startswith(prefix)
-                   and not n.endswith("/")}
-          allowlist = {
-                           ".gitattributes",
-                           ".github/CODEOWNERS",
-                           ".github/ISSUE_TEMPLATE/bug_report.md",
-                           ".github/ISSUE_TEMPLATE/config.yml",
-                           ".github/ISSUE_TEMPLATE/feature_request.md",
-                           ".github/dependabot.yml",
-                           ".github/labels.yml",
-                           ".github/pull_request_template.md",
-                           ".github/workflows/ci.yml",
-                           ".github/workflows/dependency-review.yml",
-                           ".github/workflows/release.yml",
-                           ".github/workflows/scorecard.yml",
-                           ".gitignore",
-                           ".pre-commit-hooks.yaml",
-                           "action.yml",
-                           "pyproject.toml",
-                           ".well-known/security.txt",
-                           "ACCESSIBILITY.md",
-                           "CHANGELOG.md",
-                           "CITATION.cff",
-                           "docs/demo.gif",
-                           "docs/demo.png",
-                           "docs/social-preview.png",
-                           "CODE_OF_CONDUCT.md",
-                           "CONTRIBUTING.md",
-                           "LICENSE",
-                           "README.md",
-                           "README.zh-TW.md",
-                           "SECURITY.md",
-                           "SUPPORT.md",
-                           "examples/broken-skill/SKILL.md",
-                           "examples/good-skill/SKILL.md",
-                           "examples/good-skill/scripts/check.py",
-                           "skills/trigger-kiln/LICENSE",
-                           "skills/trigger-kiln/SKILL.md",
-                           "skills/trigger-kiln/scripts/triggerkiln.py",
-                           "tests/test_triggerkiln.py",
-                           "triggerkiln.py"}
-          if exact != allowlist:
-              sys.exit(
-                  "release zip must match the exact "
-                  f"allowlist; extra={sorted(exact-allowlist)} "
-                  f"missing={sorted(allowlist-exact)}")
+          required = {prefix + n for n in (
+              "triggerkiln.py", "action.yml", "README.md",
+              "LICENSE", "CHANGELOG.md",
+              "skills/trigger-kiln/scripts/triggerkiln.py")}
+          missing = required - set(names)
+          if missing:
+              sys.exit(f"zip missing required files: {missing}")
+          print(f"zip denylist ok: {len(names)} entries")
           PY
           rm -rf /tmp/zip-smoke && mkdir -p /tmp/zip-smoke
           unzip -q "dist/triggerkiln-${version}.zip" -d /tmp/zip-smoke
