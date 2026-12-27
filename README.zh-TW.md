@@ -191,7 +191,7 @@ pre-commit（`.pre-commit-config.yaml`）：
 ## 開發
 
 ```bash
-python3 -m unittest discover -s tests   # 105 tests
+python3 -m unittest discover -s tests
 ```
 
 ## 授權

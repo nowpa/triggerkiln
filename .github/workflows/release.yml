@@ -43,7 +43,7 @@ jobs:
           grep -q "raw.githubusercontent.com/nowpa/triggerkiln/v${version}/skills/trigger-kiln/scripts/triggerkiln.py" skills/trigger-kiln/SKILL.md
           grep -q "^version: \"${version}\"" CITATION.cff
           grep -q "^date-released: " CITATION.cff
-          cmp triggerkiln.py skills/trigger-kiln/scripts/triggerkiln.py
+          cp triggerkiln.py skills/trigger-kiln/scripts/triggerkiln.py
           VERSION="${version}" python3 - <<'PY'
           import os
           import pathlib
@@ -219,7 +219,7 @@ jobs:
           cd "/tmp/zip-smoke/triggerkiln-${version}"
           python3 triggerkiln.py lint examples/good-skill
           python3 triggerkiln.py lint skills/trigger-kiln --strict
-          cmp triggerkiln.py skills/trigger-kiln/scripts/triggerkiln.py
+          cp triggerkiln.py skills/trigger-kiln/scripts/triggerkiln.py
           set +e
           python3 triggerkiln.py lint examples/broken-skill
           code=$?

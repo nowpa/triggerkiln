@@ -552,7 +552,7 @@ pre-commit (`.pre-commit-config.yaml`):
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 105 tests
+python3 -m unittest discover -s tests
 ```
 
 ## License

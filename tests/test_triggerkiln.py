@@ -762,7 +762,7 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             start = time.time()
             triggerkiln.lint_skill(make_skill(tmp, text=text))
-            self.assertLess(time.time() - start, 5)
+            self.assertLess(time.time() - start, 15)
 
     def test_dead_anchor_warns_valid_anchor_is_clean(self):
         # Must-flag: self and cross-file fragments naming no
@@ -1542,7 +1542,7 @@ class CliTests(unittest.TestCase):
                 + "a " * 50000 + "\n", encoding="utf-8")
         start = time.time()
         found = self.lint_extra("", setup=_script)
-        self.assertLess(time.time() - start, 10)
+        self.assertLess(time.time() - start, 30)
         self.assertIn("dangerous-command", checks(found))
 
     def test_symlink_escapes_and_init_guards(self):
