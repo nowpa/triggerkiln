@@ -2157,15 +2157,9 @@ class CliTests(unittest.TestCase):
             self.assertTrue(
                 sevs <= table[check],
                 f"{check}: code {sevs} vs README {table[check]}")
-        count = unittest.defaultTestLoader.discover(
-            str(ROOT / "tests")).countTestCases()
-        self.assertIn(f"# {count} tests", readme)
+        # Test counts are not hand-synced into README/CHANGELOG
+        # (non-blocking rule); rule-id table stays checked.
         self.assertIn(f"All {len(emitted)} rule ids", readme)
-        changelog = (ROOT / "CHANGELOG.md").read_text(
-            encoding="utf-8")
-        latest = _re.search(r"^- Tests: (\d+)\.", changelog,
-                            _re.MULTILINE)
-        self.assertEqual(int(latest.group(1)), count)
         citation = (ROOT / "CITATION.cff").read_text(
             encoding="utf-8")
         self.assertIn(f'version: "{triggerkiln.__version__}"',
@@ -3074,7 +3068,8 @@ class CliTests(unittest.TestCase):
                    "# G\n\n```bash\nsh x.sh\n```\n"})))
         # Release guards: actions/security-events read,
         # push-on-main CI/CodeQL, zero open alerts, zip
-        # allowlist ignores directory entries.
+        # denylist blocks internal/secret files, required
+        # files must ship (non-blocking zip rule).
         release = (ROOT / ".github" / "workflows"
                    / "release.yml").read_text(encoding="utf-8")
         for needle in ("actions: read",
@@ -3084,7 +3079,9 @@ class CliTests(unittest.TestCase):
                        "code-scanning/analyses?ref=refs/heads/main",
                        '.tool.name == \\"CodeQL\\"',
                        "code-scanning/alerts?state=open&ref=refs/heads/main&tool_name=CodeQL",
-                       'not n.endswith("/")'):
+                       "_denied(n[len(prefix):])",
+                       'rel == "QUEUE.md"',
+                       "zip missing required files"):
             self.assertIn(needle, release)
 
     def test_round20_21_paired_must_flag_and_clean(self):

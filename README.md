@@ -12,8 +12,7 @@ invalid names, trigger descriptions too vague to fire, dead links,
 referenced scripts that were never copied, leftover TODOs, secret shapes, dangerous download-and-execute commands, and bundled auto-execution config.
 
 Zero dependencies — Python 3.9+ standard library only (CI tests
-3.9 and 3.12 on Ubuntu, Windows, and macOS; all six
-jobs are required branch-protection checks). No network,
+3.9 and 3.12 on Ubuntu, Windows, and macOS). No network,
 no telemetry, your files never leave your machine.
 
 For `SKILL.md` agent-skill folders — the format used by
